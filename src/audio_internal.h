@@ -407,4 +407,105 @@ struct FrameWindow {
     return as<i32>(keel::round_i64(s * 2147483647.0));
 }
 
+inline constexpr usize kStreamDecodeChunkBytes = 1024u * 1024u; // 1 MiB scratch window
+
+[[nodiscard]] inline Result<usize> read_header_prefix(const ByteReader& reader, MutArrayRef<u8> buf) noexcept {
+    return reader.read_at(0ULL, buf);
+}
+
+[[nodiscard]] inline Result<MutArrayRef<u8>> request_output_buffer(AudioOutputAllocFn alloc_out,
+                                                                   u64 frames, u16 channels,
+                                                                   AudioSampleType sample_type) {
+    if (alloc_out.empty()) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize elem_size = audio_sample_size(sample_type);
+    if (elem_size == 0 || channels == 0) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    const u64 max_usize = as<u64>(Limits<usize>::kMax);
+    if (frames > max_usize / as<u64>(channels)) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    const usize sample_count = as<usize>(frames) * as<usize>(channels);
+    if (sample_count > Limits<usize>::kMax / elem_size) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    const usize needed_bytes = sample_count * elem_size;
+    KEEL_TRY_ASSIGN(MutArrayRef<u8> out, alloc_out(frames, channels, sample_type));
+    if (out.size() < needed_bytes) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    return out;
+}
+
+template <typename DecodeIntoFn>
+[[nodiscard]] inline Result<AudioBuffer> decode_to_buffer(const AudioDecodeOptions& opts, DecodeIntoFn&& fn) {
+    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Array<u8> storage(dst_alloc);
+    auto alloc_cb = [&](u64 frames, u16 channels, AudioSampleType sample_type) -> Result<MutArrayRef<u8>> {
+        KEEL_TRY_ASSIGN(storage, alloc_sample_buffer(frames, channels, sample_type, dst_alloc));
+        return storage.as_mut_ref();
+    };
+    KEEL_TRY_ASSIGN(AudioDecodeInfo dec_info, fn(AudioOutputAllocFn(alloc_cb)));
+    AudioBuffer buf;
+    buf.sample_rate = dec_info.sample_rate;
+    buf.bits_per_sample = dec_info.bits_per_sample;
+    buf.channels = dec_info.channels;
+    buf.frames = dec_info.frames;
+    buf.total_source_frames = dec_info.total_source_frames;
+    buf.sample_type = dec_info.sample_type;
+    buf.layout = dec_info.layout;
+    buf.data = keel::move(storage);
+    buf.metadata = keel::move(dec_info.metadata);
+    return buf;
+}
+
+// Streams `total_frames` raw fixed-stride frames starting at `start_byte` from `reader`.
+// Zero-copy when `reader.contiguous_view()` is non-empty; otherwise reads in <= 1 MiB blocks.
+template <typename ProcessFn>
+[[nodiscard]] inline ErrorCode stream_raw_frames(const ByteReader& reader, u64 start_byte, u64 total_frames,
+                                                 usize frame_stride, Allocator* scratch_alloc,
+                                                 ProcessFn&& process_chunk) {
+    if (total_frames == 0ULL) return ErrorCode::Ok;
+    if (frame_stride == 0u) [[unlikely]] return ErrorCode::InvalidData;
+    const u64 max_u64 = Limits<u64>::kMax;
+    if (total_frames > max_u64 / as<u64>(frame_stride)) [[unlikely]] return ErrorCode::OutOfRange;
+    const u64 total_bytes = total_frames * as<u64>(frame_stride);
+    const u64 reader_len = reader.size();
+    if (start_byte > reader_len || total_bytes > reader_len - start_byte) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+
+    const ArrayRef<u8> view = reader.contiguous_view();
+    if (!view.empty()) {
+        if (start_byte > as<u64>(view.size()) || total_bytes > as<u64>(view.size()) - start_byte) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        process_chunk(view.data() + as<usize>(start_byte), total_frames, 0ULL);
+        return ErrorCode::Ok;
+    }
+
+    const usize chunk_frames_cap = keel::max<usize>(usize{1}, kStreamDecodeChunkBytes / frame_stride);
+    const usize buf_frames =
+        (total_frames < as<u64>(chunk_frames_cap)) ? as<usize>(total_frames) : chunk_frames_cap;
+    const usize buf_bytes = buf_frames * frame_stride;
+
+    Array<u8> buf(buf_bytes, u8{0}, scratch_alloc ? scratch_alloc : default_allocator());
+    u64 frame_pos = 0ULL;
+    while (frame_pos < total_frames) {
+        const u64 rem = total_frames - frame_pos;
+        const u64 n = (rem < as<u64>(buf_frames)) ? rem : as<u64>(buf_frames);
+        const usize nbytes = as<usize>(n) * frame_stride;
+        const u64 file_off = start_byte + frame_pos * as<u64>(frame_stride);
+        const Error err = reader.read_exact(file_off, MutArrayRef<u8>(buf.data(), nbytes));
+        if (err.is_err()) [[unlikely]] {
+            return err.code;
+        }
+        process_chunk(buf.data(), n, frame_pos);
+        frame_pos += n;
+    }
+    return ErrorCode::Ok;
+}
+
 } // namespace keel::audiofile::audio_detail

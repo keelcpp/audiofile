@@ -1,6 +1,8 @@
 #pragma once
 
 #include "keel/array.h"
+#include "keel/function_ref.h"
+#include "keel/io.h"
 #include "keel/result.h"
 #include "keel/string.h"
 
@@ -30,6 +32,17 @@ enum class AudioSampleType : u8 {
 enum class AudioChannelLayout : u8 {
     Interleaved = 0, // [frame * channels + ch]
     Planar,          // [ch * frames + frame]
+};
+
+enum class AiffEncoding : u8 {
+    PcmBe = 0,
+    PcmLe,
+    PcmU8,
+    Float32Be,
+    Float64Be,
+    MuLaw,
+    ALaw,
+    Unsupported,
 };
 
 [[nodiscard]] constexpr usize audio_sample_size(AudioSampleType type) noexcept {
@@ -90,14 +103,115 @@ struct AudioInfo {
     [[nodiscard]] AudioInfo clone(Allocator* alloc = nullptr) const;
 };
 
+struct AudioHeaderOptions {
+    bool read_metadata = true; // false => skip optional metadata chunks (e.g. trailing LIST INFO, ID3v1, VORBIS_COMMENT)
+    Allocator* allocator = nullptr;
+};
+
+struct WavHeader {
+    AudioInfo info;
+    u16 format_tag = 0;
+    u16 block_align = 0;
+    u32 frame_stride = 0;
+    u64 data_offset = 0;
+    u64 data_size = 0;
+    AudioSampleType native_sample_type = AudioSampleType::F64;
+    bool is_rf64 = false;
+    bool has_data = false;
+};
+
+struct AiffHeader {
+    AudioInfo info;
+    AiffEncoding encoding = AiffEncoding::PcmBe;
+    u32 bytes_per_sample = 0;
+    u32 frame_stride = 0;
+    u64 data_offset = 0;
+    u64 data_size = 0;
+    AudioSampleType native_sample_type = AudioSampleType::F64;
+    bool is_aifc = false;
+    bool has_ssnd = false;
+};
+
+struct AuHeader {
+    AudioInfo info;
+    u32 encoding = 0;
+    u32 bytes_per_sample = 0;
+    u32 frame_stride = 0;
+    u64 data_offset = 0;
+    u64 data_size = 0;
+    AudioSampleType native_sample_type = AudioSampleType::F64;
+    bool encoding_supported = false;
+};
+
+struct FlacSeekPoint {
+    u64 sample_number = 0;
+    u64 stream_offset = 0; // Byte offset relative to FlacHeader::audio_offset
+    u16 frame_samples = 0;
+};
+
+struct FlacHeader {
+    AudioInfo info;
+    u32 min_block_size = 0;
+    u32 max_block_size = 0;
+    u32 min_frame_size = 0;
+    u32 max_frame_size = 0;
+    u64 audio_offset = 0;
+    AudioSampleType native_sample_type = AudioSampleType::I16;
+    Array<FlacSeekPoint> seek_points;
+};
+
+struct Mp3Header {
+    AudioInfo info;
+    u64 audio_start = 0;
+    u64 audio_end = 0;
+    u64 first_frame_offset = 0;
+    u16 first_frame_size = 0;
+    u16 samples_per_frame = 0;
+    u16 free_format_base = 0;
+    u8 mpeg_version = 0;
+    u8 layer = 0;
+    bool is_vbr_tag_frame = false;
+    bool has_vbr_frames = false;
+    bool has_gapless = false;
+    u32 vbr_total_frames = 0;
+    u32 vbr_total_bytes = 0;
+    u16 enc_delay = 0;
+    u16 enc_padding = 0;
+};
+
+struct AudioHeader {
+    AudioInfo info;
+    AudioSampleType native_sample_type = AudioSampleType::F64;
+    u64 data_offset = 0;
+    u64 data_size = 0;
+    u32 frame_stride = 0;
+    bool is_seekable = false;
+};
+
 struct AudioDecodeOptions {
-    u64 start_frame = 0;             // 0-based inclusive
-    u64 end_frame = Limits<u64>::kMax;         // 0-based exclusive, ~0 = end of stream
-    bool native_sample_type = false; // false => normalized [-1, 1] F64; true => preserve native sample type
+    u64 start_frame = 0;               // 0-based inclusive
+    u64 end_frame = Limits<u64>::kMax; // 0-based exclusive, kMax = end of stream
+    bool native_sample_type = false;   // false => normalized [-1, 1] F64; true => preserve native sample type
+    bool read_metadata = true;         // false => skip optional metadata when decoding
     AudioChannelLayout layout = AudioChannelLayout::Interleaved;
     u64 max_frames = kDefaultMaxAudioFrames;
     Allocator* allocator = nullptr;
 };
+
+struct AudioDecodeInfo {
+    f64 sample_rate = 0.0;
+    u16 bits_per_sample = 16;
+    u16 channels = 0;
+    u64 frames = 0;
+    u64 total_source_frames = 0;
+    AudioSampleType sample_type = AudioSampleType::F64;
+    AudioChannelLayout layout = AudioChannelLayout::Interleaved;
+    AudioMetadata metadata;
+};
+
+// Allocates caller-owned output storage for `decode_*_into` once exact decoded dimensions are known.
+// Invoked only when `frames > 0`. Must return a slice of at least `frames * channels * audio_sample_size(type)` bytes.
+using AudioOutputAllocFn = FunctionRef<Result<MutArrayRef<u8>>(u64 frames, u16 channels, AudioSampleType type)>;
 
 struct AudioView {
     f64 sample_rate = 0.0;
@@ -228,30 +342,54 @@ struct AudioEncodeOptions {
     Allocator* allocator = nullptr;
 };
 
-// Format sniffing
-[[nodiscard]] bool is_wav_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] bool is_flac_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] bool is_mp3_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] bool is_aiff_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] bool is_au_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] AudioFormat sniff_audio_format(ArrayRef<u8> bytes) noexcept;
+// Format sniffing (reads at most 16 bytes from `reader`)
+[[nodiscard]] bool is_wav(const ByteReader& reader) noexcept;
+[[nodiscard]] bool is_flac(const ByteReader& reader) noexcept;
+[[nodiscard]] bool is_mp3(const ByteReader& reader) noexcept;
+[[nodiscard]] bool is_aiff(const ByteReader& reader) noexcept;
+[[nodiscard]] bool is_au(const ByteReader& reader) noexcept;
+[[nodiscard]] AudioFormat sniff_audio_format(const ByteReader& reader) noexcept;
 
-// Metadata peeking
-[[nodiscard]] Result<AudioInfo> peek_audio(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_wav(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_flac(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_mp3(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_aiff(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_au(ArrayRef<u8> bytes, Allocator* alloc = nullptr);
-[[nodiscard]] Result<AudioInfo> peek_audio_file(StringRef path, Allocator* alloc = nullptr);
+// Header reading (reads only container headers / metadata — never full audio payloads)
+[[nodiscard]] Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<AiffHeader> read_aiff_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<AuHeader> read_au_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<AudioHeader> read_audio_header_file(StringRef path, const AudioHeaderOptions& opts = {});
 
-// Audio decoding
-[[nodiscard]] Result<AudioBuffer> decode_audio(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_wav(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_flac(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_aiff(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_au(ArrayRef<u8> bytes, const AudioDecodeOptions& opts = {});
+// Zero-copy streaming decoding directly into caller-allocated sample storage
+[[nodiscard]] Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeader& hdr,
+                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+[[nodiscard]] Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHeader& hdr,
+                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+[[nodiscard]] Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader& hdr,
+                                                     const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+[[nodiscard]] Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHeader& hdr,
+                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+[[nodiscard]] Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Header& hdr,
+                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+[[nodiscard]] Result<AudioDecodeInfo> decode_audio_into(const ByteReader& reader, const AudioDecodeOptions& opts,
+                                                        AudioOutputAllocFn alloc_out);
+
+// Decoding into an owning AudioBuffer
+[[nodiscard]] Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_wav(const ByteReader& reader, const WavHeader& hdr,
+                                             const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_aiff(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_aiff(const ByteReader& reader, const AiffHeader& hdr,
+                                              const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_au(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_au(const ByteReader& reader, const AuHeader& hdr,
+                                            const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_flac(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_flac(const ByteReader& reader, const FlacHeader& hdr,
+                                              const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_mp3(const ByteReader& reader, const Mp3Header& hdr,
+                                             const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_audio(const ByteReader& reader, const AudioDecodeOptions& opts = {});
 [[nodiscard]] Result<AudioBuffer> read_audio(StringRef path, const AudioDecodeOptions& opts = {});
 
 // Audio encoding

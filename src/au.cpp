@@ -1,10 +1,14 @@
 #include "audio_internal.h"
 
+#include "keel/arena.h"
+
 namespace keel::audiofile {
 
-bool is_au_bytes(ArrayRef<u8> bytes) noexcept {
-    if (bytes.size() < 4) return false;
-    return mem_eq(bytes.data(), ".snd", 4);
+bool is_au(const ByteReader& reader) noexcept {
+    u8 hdr[4]{};
+    auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err() || r.value() < 4u) return false;
+    return mem_eq(hdr, ".snd", 4);
 }
 
 namespace {
@@ -12,7 +16,7 @@ namespace au_detail {
 
 struct AuEncodingSpec {
     u16 bits_per_sample = 0;
-    usize bytes_per_sample = 0;
+    u32 bytes_per_sample = 0;
     AudioSampleType native_type = AudioSampleType::F64;
     StringRef label{};
     bool supported = false;
@@ -20,268 +24,336 @@ struct AuEncodingSpec {
 
 [[nodiscard]] AuEncodingSpec describe_au_encoding(u32 encoding) noexcept {
     switch (encoding) {
-        case 1:
-            return {8, 1, AudioSampleType::I16, "Mu-law", true};
-        case 2:
-            return {8, 1, AudioSampleType::I8, "Linear 8-bit PCM", true};
-        case 3:
-            return {16, 2, AudioSampleType::I16, "Linear 16-bit PCM", true};
-        case 4:
-            return {24, 3, AudioSampleType::I32, "Linear 24-bit PCM", true};
-        case 5:
-            return {32, 4, AudioSampleType::I32, "Linear 32-bit PCM", true};
-        case 6:
-            return {32, 4, AudioSampleType::F32, "IEEE 32-bit Float", true};
-        case 7:
-            return {64, 8, AudioSampleType::F64, "IEEE 64-bit Float", true};
-        case 27:
-            return {8, 1, AudioSampleType::I16, "A-law", true};
+        case 1u:
+            return {8u, 1u, AudioSampleType::I16, "Mu-law", true};
+        case 2u:
+            return {8u, 1u, AudioSampleType::I8, "Linear 8-bit PCM", true};
+        case 3u:
+            return {16u, 2u, AudioSampleType::I16, "Linear 16-bit PCM", true};
+        case 4u:
+            return {24u, 3u, AudioSampleType::I32, "Linear 24-bit PCM", true};
+        case 5u:
+            return {32u, 4u, AudioSampleType::I32, "Linear 32-bit PCM", true};
+        case 6u:
+            return {32u, 4u, AudioSampleType::F32, "IEEE 32-bit Float", true};
+        case 7u:
+            return {64u, 8u, AudioSampleType::F64, "IEEE 64-bit Float", true};
+        case 27u:
+            return {8u, 1u, AudioSampleType::I16, "A-law", true};
         default:
             break;
     }
-    return {0, 2, AudioSampleType::F64, {}, false};
+    return {0u, 2u, AudioSampleType::F64, {}, false};
 }
 
-[[nodiscard]] String parse_au_annotation(const u8* data, u32 data_offset, Allocator* alloc) {
+[[nodiscard]] String parse_au_annotation(const ByteReader& reader, u32 data_offset, Allocator* alloc) {
     if (data_offset <= 24u) {
         return String(alloc);
     }
-    const u8* ptr = data + 24;
-    usize annot_len = as<usize>(data_offset - 24u);
+    constexpr u32 kMaxAnnotBytes = 1024u * 1024u;
+    const usize annot_cap = as<usize>(keel::min<u32>(data_offset - 24u, kMaxAnnotBytes));
+    const ArrayRef<u8> view = reader.contiguous_view();
+    if (!view.empty()) {
+        const u8* ptr = view.data() + 24u;
+        usize annot_len = annot_cap;
+        for (usize i = 0; i < annot_len; ++i) {
+            if (ptr[i] == 0u) {
+                annot_len = i;
+                break;
+            }
+        }
+        return audio_detail::make_trimmed_string(ptr, annot_len, alloc);
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<u8> buf(annot_cap, u8{0}, scratch.allocator());
+    if (reader.read_exact(24ULL, buf.as_mut_ref()).is_err()) {
+        return String(alloc);
+    }
+    usize annot_len = annot_cap;
     for (usize i = 0; i < annot_len; ++i) {
-        if (ptr[i] == 0u) {
+        if (buf[i] == 0u) {
             annot_len = i;
             break;
         }
     }
-    return audio_detail::make_trimmed_string(ptr, annot_len, alloc);
+    return audio_detail::make_trimmed_string(buf.data(), annot_len, alloc);
+}
+
+template <typename OutT, typename SampleDecodeFn>
+inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
+                               usize frame_stride, usize bytes_per_sample, AudioChannelLayout layout, OutT* dst,
+                               SampleDecodeFn&& decode_sample) noexcept {
+    const usize n = as<usize>(chunk_frames);
+    if (layout == AudioChannelLayout::Planar) {
+        const usize stride_out = as<usize>(total_frames);
+        const usize base_off = as<usize>(out_off);
+        const u8* p = raw;
+        for (usize t = 0; t < n; ++t, p += frame_stride) {
+            const u8* s = p;
+            const usize pos = base_off + t;
+            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
+                dst[as<usize>(ch) * stride_out + pos] = decode_sample(s);
+            }
+        }
+    } else {
+        OutT* out_p = dst + as<usize>(out_off) * as<usize>(num_channels);
+        const u8* p = raw;
+        for (usize t = 0; t < n; ++t, p += frame_stride) {
+            const u8* s = p;
+            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
+                *out_p++ = decode_sample(s);
+            }
+        }
+    }
 }
 
 } // namespace au_detail
 } // namespace
 
-Result<AudioInfo> peek_au(ArrayRef<u8> bytes, Allocator* alloc) {
-    if (bytes.size() < 4) [[unlikely]] {
+Result<AuHeader> read_au_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+    const u64 file_len = reader.size();
+    if (file_len < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
-    if (!is_au_bytes(bytes)) [[unlikely]] {
+    u8 hdr[24]{};
+    const auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err()) [[unlikely]] {
+        return r.error();
+    }
+    if (r.value() < 4u) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    if (!mem_eq(hdr, ".snd", 4)) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
-    if (bytes.size() < 24) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    const u8* d = bytes.data();
-    const usize len = bytes.size();
-
-    const u32 data_offset = audio_detail::read_u32_be(d + 4);
-    const u32 data_size = audio_detail::read_u32_be(d + 8);
-    const u32 encoding = audio_detail::read_u32_be(d + 12);
-    const u32 sample_rate = audio_detail::read_u32_be(d + 16);
-    const u32 num_channels = audio_detail::read_u32_be(d + 20);
-
-    if (data_offset < 24u || num_channels == 0u || num_channels > 0xFFFFu || sample_rate == 0u) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    if (data_offset > len) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    const au_detail::AuEncodingSpec spec = au_detail::describe_au_encoding(encoding);
-
-    AudioInfo info;
-    info.format = AudioFormat::Au;
-    info.channels = num_channels;
-    info.sample_rate = as<f64>(sample_rate);
-    info.bits_per_sample = spec.bits_per_sample;
-    if (spec.supported) {
-        info.compression_method = String(spec.label, dst_alloc);
-    } else {
-        info.compression_method = audio_detail::format_label_u32("Encoding ", encoding, dst_alloc);
-    }
-    info.metadata.comment = au_detail::parse_au_annotation(d, data_offset, dst_alloc);
-
-    const u64 actual_data_bytes = (data_size != 0xFFFFFFFFu && data_size > 0u)
-                                      ? as<u64>(data_size)
-                                      : as<u64>(len - as<usize>(data_offset));
-    const u64 block_align = as<u64>(num_channels) * as<u64>(spec.bytes_per_sample);
-    if (block_align > 0ULL) {
-        info.total_frames = actual_data_bytes / block_align;
-        info.duration_sec = as<f64>(info.total_frames) / info.sample_rate;
-        if (info.duration_sec > 0.0 && len > 0) {
-            info.bit_rate_kbps = audio_detail::safe_f64_to_u32((as<f64>(len) * 8.0) / (info.duration_sec * 1000.0));
-        }
-    }
-
-    return info;
-}
-
-Result<AudioBuffer> decode_au(ArrayRef<u8> bytes, const AudioDecodeOptions& opts) {
-    if (bytes.size() < 4) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-    if (!is_au_bytes(bytes)) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    if (bytes.size() < 24) [[unlikely]] {
+    if (r.value() < 24u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
     Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
-    const u8* d = bytes.data();
-    const usize len = bytes.size();
 
-    const u32 data_offset = audio_detail::read_u32_be(d + 4);
-    const u32 data_size = audio_detail::read_u32_be(d + 8);
-    const u32 encoding = audio_detail::read_u32_be(d + 12);
-    const u32 sample_rate = audio_detail::read_u32_be(d + 16);
-    const u32 num_channels_u32 = audio_detail::read_u32_be(d + 20);
+    const u32 data_offset = audio_detail::read_u32_be(hdr + 4);
+    const u32 data_size = audio_detail::read_u32_be(hdr + 8);
+    const u32 encoding = audio_detail::read_u32_be(hdr + 12);
+    const u32 sample_rate = audio_detail::read_u32_be(hdr + 16);
+    const u32 num_channels = audio_detail::read_u32_be(hdr + 20);
 
-    if (data_offset < 24u || num_channels_u32 == 0u || num_channels_u32 > 0xFFFFu || sample_rate == 0u) [[unlikely]] {
+    if (data_offset < 24u || num_channels == 0u || num_channels > 0xFFFFu || sample_rate == 0u) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
-    if (data_offset > len) [[unlikely]] {
+    if (as<u64>(data_offset) > file_len) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
     const au_detail::AuEncodingSpec spec = au_detail::describe_au_encoding(encoding);
-    if (!spec.supported) [[unlikely]] {
+    const u64 remaining = file_len - as<u64>(data_offset);
+    const u64 declared_bytes = (data_size != 0xFFFFFFFFu) ? as<u64>(data_size) : remaining;
+    const u32 frame_stride = num_channels * spec.bytes_per_sample;
+
+    AuHeader out;
+    out.encoding = encoding;
+    out.bytes_per_sample = spec.bytes_per_sample;
+    out.frame_stride = frame_stride;
+    out.data_offset = as<u64>(data_offset);
+    out.data_size = declared_bytes;
+    out.native_sample_type = spec.native_type;
+    out.encoding_supported = spec.supported;
+
+    out.info.format = AudioFormat::Au;
+    out.info.channels = num_channels;
+    out.info.sample_rate = as<f64>(sample_rate);
+    out.info.bits_per_sample = spec.bits_per_sample;
+    if (spec.supported) {
+        out.info.compression_method = String(spec.label, dst_alloc);
+    } else {
+        out.info.compression_method = audio_detail::format_label_u32("Encoding ", encoding, dst_alloc);
+    }
+    if (opts.read_metadata) {
+        out.info.metadata.comment = au_detail::parse_au_annotation(reader, data_offset, dst_alloc);
+    }
+
+    if (frame_stride > 0u) {
+        out.info.total_frames = declared_bytes / as<u64>(frame_stride);
+        out.info.duration_sec = as<f64>(out.info.total_frames) / out.info.sample_rate;
+        if (out.info.duration_sec > 0.0 && file_len > 0ULL) {
+            out.info.bit_rate_kbps =
+                audio_detail::safe_f64_to_u32((as<f64>(file_len) * 8.0) / (out.info.duration_sec * 1000.0));
+        }
+    }
+
+    return out;
+}
+
+Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader& hdr,
+                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out) {
+    if (hdr.info.format != AudioFormat::Au || hdr.info.channels == 0u || hdr.info.channels > 0xFFFFu ||
+        !(hdr.info.sample_rate > 0.0)) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+    if (!hdr.encoding_supported) [[unlikely]] {
         return ErrorCode::NotSupported;
     }
 
-    const u16 num_channels = as<u16>(num_channels_u32);
-    const usize block_align = as<usize>(num_channels) * spec.bytes_per_sample;
-    const usize remaining = len - as<usize>(data_offset);
-
-    const u64 declared_bytes =
-        (data_size != 0xFFFFFFFFu) ? as<u64>(data_size) : as<u64>(remaining);
-    const u64 available_frames = declared_bytes / as<u64>(block_align);
+    const u16 num_channels = as<u16>(hdr.info.channels);
+    const usize bps_bytes = as<usize>(hdr.bytes_per_sample);
+    const usize block_align = as<usize>(num_channels) * bps_bytes;
+    const u64 available_frames = (block_align > 0u) ? (hdr.data_size / as<u64>(block_align)) : 0ULL;
 
     KEEL_TRY_ASSIGN(const audio_detail::FrameWindow win, audio_detail::compute_frame_window(available_frames, opts));
 
-    const AudioSampleType out_type = opts.native_sample_type ? spec.native_type : AudioSampleType::F64;
+    const AudioSampleType out_type = opts.native_sample_type ? hdr.native_sample_type : AudioSampleType::F64;
+    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
 
-    AudioBuffer res;
-    res.sample_rate = as<f64>(sample_rate);
-    res.bits_per_sample = spec.bits_per_sample;
-    res.channels = num_channels;
-    res.frames = win.count;
-    res.total_source_frames = available_frames;
-    res.sample_type = out_type;
-    res.layout = opts.layout;
-    res.metadata.comment = au_detail::parse_au_annotation(d, data_offset, dst_alloc);
-
-    if (win.count == 0) {
-        res.data = Array<u8>(dst_alloc);
-        return res;
+    AudioDecodeInfo dec;
+    dec.sample_rate = hdr.info.sample_rate;
+    dec.bits_per_sample = hdr.info.bits_per_sample;
+    dec.channels = num_channels;
+    dec.frames = win.count;
+    dec.total_source_frames = available_frames;
+    dec.sample_type = out_type;
+    dec.layout = opts.layout;
+    if (opts.read_metadata) {
+        dec.metadata = hdr.info.metadata.clone(dst_alloc);
     }
 
+    if (win.count == 0ULL) {
+        return dec;
+    }
+
+    const u64 file_len = reader.size();
+    if (hdr.data_offset > file_len) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    const u64 remaining = file_len - hdr.data_offset;
     const u64 end_frame = win.start + win.count;
-    if (end_frame > as<u64>(remaining) / as<u64>(block_align)) [[unlikely]] {
+    if (end_frame > remaining / as<u64>(block_align)) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    KEEL_TRY_ASSIGN(res.data, audio_detail::alloc_sample_buffer(win.count, num_channels, out_type, dst_alloc));
+    KEEL_TRY_ASSIGN(MutArrayRef<u8> out_bytes,
+                    audio_detail::request_output_buffer(alloc_out, win.count, num_channels, out_type));
 
-    const u8* raw_samples = d + as<usize>(data_offset) + as<usize>(win.start) * block_align;
+    const u64 start_byte = hdr.data_offset + win.start * as<u64>(block_align);
     const u64 nframes = win.count;
-    const usize bps_bytes = spec.bytes_per_sample;
+    const AudioChannelLayout layout = opts.layout;
+    const u32 encoding = hdr.encoding;
+
+    ArenaTemp scratch = get_scratch(dst_alloc);
+    ErrorCode stream_ec = ErrorCode::Ok;
 
     if (!opts.native_sample_type) {
-        f64* dst = res.samples_f64().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                const u8* s = frame + as<usize>(ch) * bps_bytes;
-                f64 val = 0.0;
-                switch (encoding) {
-                    case 1:
-                        val = as<f64>(audio_detail::decode_mu_law(*s)) / 32768.0;
-                        break;
-                    case 2:
-                        val = as<f64>(as<i8>(*s)) / 128.0;
-                        break;
-                    case 3:
-                        val = as<f64>(audio_detail::read_i16_be(s)) / 32768.0;
-                        break;
-                    case 4:
-                        val = as<f64>(audio_detail::read_i24_be(s)) / 8388608.0;
-                        break;
-                    case 5:
-                        val = as<f64>(audio_detail::read_i32_be(s)) / 2147483648.0;
-                        break;
-                    case 6:
-                        val = as<f64>(audio_detail::read_f32_be(s));
-                        break;
-                    case 7:
-                        val = audio_detail::read_f64_be(s);
-                        break;
-                    case 27:
-                        val = as<f64>(audio_detail::decode_a_law(*s)) / 32768.0;
-                        break;
-                    default:
-                        break;
-                }
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] = val;
-            }
+        f64* dst = reinterpret_cast<f64*>(out_bytes.data());
+        auto run_f64 = [&](auto&& fn) {
+            stream_ec = audio_detail::stream_raw_frames(
+                reader, start_byte, nframes, block_align, scratch.allocator(),
+                [&](const u8* raw, u64 cf, u64 off) noexcept {
+                    au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, bps_bytes, layout,
+                                                  dst, fn);
+                });
+        };
+        switch (encoding) {
+            case 1u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::decode_mu_law(*s)) * (1.0 / 32768.0); });
+                break;
+            case 2u:
+                run_f64([](const u8* s) noexcept { return as<f64>(as<i8>(*s)) * (1.0 / 128.0); });
+                break;
+            case 3u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::read_i16_be(s)) * (1.0 / 32768.0); });
+                break;
+            case 4u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::read_i24_be(s)) * (1.0 / 8388608.0); });
+                break;
+            case 5u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::read_i32_be(s)) * (1.0 / 2147483648.0); });
+                break;
+            case 6u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::read_f32_be(s)); });
+                break;
+            case 7u:
+                run_f64([](const u8* s) noexcept { return audio_detail::read_f64_be(s); });
+                break;
+            case 27u:
+                run_f64([](const u8* s) noexcept { return as<f64>(audio_detail::decode_a_law(*s)) * (1.0 / 32768.0); });
+                break;
+            default:
+                return ErrorCode::NotSupported;
         }
     } else if (out_type == AudioSampleType::I8) {
-        i8* dst = res.samples_i8().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] = as<i8>(frame[ch]);
-            }
-        }
+        i8* dst = reinterpret_cast<i8*>(out_bytes.data());
+        stream_ec = audio_detail::stream_raw_frames(
+            reader, start_byte, nframes, block_align, scratch.allocator(),
+            [&](const u8* raw, u64 cf, u64 off) noexcept {
+                au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 1u, layout, dst,
+                                              [](const u8* s) noexcept { return as<i8>(*s); });
+            });
     } else if (out_type == AudioSampleType::I16) {
-        i16* dst = res.samples_i16().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                i16 val = 0;
-                if (encoding == 1u) {
-                    val = audio_detail::decode_mu_law(frame[ch]);
-                } else if (encoding == 27u) {
-                    val = audio_detail::decode_a_law(frame[ch]);
-                } else {
-                    val = audio_detail::read_i16_be(frame + as<usize>(ch) * 2);
-                }
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] = val;
-            }
+        i16* dst = reinterpret_cast<i16*>(out_bytes.data());
+        auto run_i16 = [&](usize elem_bytes, auto&& fn) {
+            stream_ec = audio_detail::stream_raw_frames(
+                reader, start_byte, nframes, block_align, scratch.allocator(),
+                [&](const u8* raw, u64 cf, u64 off) noexcept {
+                    au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, elem_bytes, layout,
+                                                  dst, fn);
+                });
+        };
+        if (encoding == 1u) {
+            run_i16(1u, [](const u8* s) noexcept { return audio_detail::decode_mu_law(*s); });
+        } else if (encoding == 27u) {
+            run_i16(1u, [](const u8* s) noexcept { return audio_detail::decode_a_law(*s); });
+        } else {
+            run_i16(2u, [](const u8* s) noexcept { return audio_detail::read_i16_be(s); });
         }
     } else if (out_type == AudioSampleType::I32) {
-        i32* dst = res.samples_i32().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                const i32 val = (encoding == 4u)
-                                    ? audio_detail::read_i24_be(frame + as<usize>(ch) * 3)
-                                    : audio_detail::read_i32_be(frame + as<usize>(ch) * 4);
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] = val;
-            }
+        i32* dst = reinterpret_cast<i32*>(out_bytes.data());
+        if (encoding == 4u) {
+            stream_ec = audio_detail::stream_raw_frames(
+                reader, start_byte, nframes, block_align, scratch.allocator(),
+                [&](const u8* raw, u64 cf, u64 off) noexcept {
+                    au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 3u, layout, dst,
+                                                  [](const u8* s) noexcept { return audio_detail::read_i24_be(s); });
+                });
+        } else {
+            stream_ec = audio_detail::stream_raw_frames(
+                reader, start_byte, nframes, block_align, scratch.allocator(),
+                [&](const u8* raw, u64 cf, u64 off) noexcept {
+                    au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 4u, layout, dst,
+                                                  [](const u8* s) noexcept { return audio_detail::read_i32_be(s); });
+                });
         }
     } else if (out_type == AudioSampleType::F32) {
-        f32* dst = res.samples_f32().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] =
-                    audio_detail::read_f32_be(frame + as<usize>(ch) * 4);
-            }
-        }
+        f32* dst = reinterpret_cast<f32*>(out_bytes.data());
+        stream_ec = audio_detail::stream_raw_frames(
+            reader, start_byte, nframes, block_align, scratch.allocator(),
+            [&](const u8* raw, u64 cf, u64 off) noexcept {
+                au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 4u, layout, dst,
+                                              [](const u8* s) noexcept { return audio_detail::read_f32_be(s); });
+            });
     } else {
-        f64* dst = res.samples_f64().data();
-        for (u64 t = 0; t < nframes; ++t) {
-            const u8* frame = raw_samples + as<usize>(t) * block_align;
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                dst[audio_detail::sample_index(t, ch, nframes, num_channels, opts.layout)] =
-                    audio_detail::read_f64_be(frame + as<usize>(ch) * 8);
-            }
-        }
+        f64* dst = reinterpret_cast<f64*>(out_bytes.data());
+        stream_ec = audio_detail::stream_raw_frames(
+            reader, start_byte, nframes, block_align, scratch.allocator(),
+            [&](const u8* raw, u64 cf, u64 off) noexcept {
+                au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 8u, layout, dst,
+                                              [](const u8* s) noexcept { return audio_detail::read_f64_be(s); });
+            });
     }
 
-    return res;
+    if (stream_ec != ErrorCode::Ok) [[unlikely]] {
+        return stream_ec;
+    }
+    return dec;
+}
+
+Result<AudioBuffer> decode_au(const ByteReader& reader, const AuHeader& hdr, const AudioDecodeOptions& opts) {
+    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
+        return decode_au_into(reader, hdr, opts, alloc_out);
+    });
+}
+
+Result<AudioBuffer> decode_au(const ByteReader& reader, const AudioDecodeOptions& opts) {
+    KEEL_TRY_ASSIGN(AuHeader hdr, read_au_header(reader, AudioHeaderOptions{opts.read_metadata, opts.allocator}));
+    return decode_au(reader, hdr, opts);
 }
 
 Result<Array<u8>> encode_au(const AudioView& view, const AudioEncodeOptions& opts) {
@@ -303,28 +375,28 @@ Result<Array<u8>> encode_au(const AudioView& view, const AudioEncodeOptions& opt
     }
     const u32 sample_rate_u32 = as<u32>(sr_rounded);
 
-    u32 encoding = 3;
-    usize bytes_per_sample = 2;
+    u32 encoding = 3u;
+    usize bytes_per_sample = 2u;
     if (use_float) {
-        if (bps == 32) {
-            encoding = 6;
-            bytes_per_sample = 4;
+        if (bps == 32u) {
+            encoding = 6u;
+            bytes_per_sample = 4u;
         } else {
-            encoding = 7;
-            bytes_per_sample = 8;
+            encoding = 7u;
+            bytes_per_sample = 8u;
         }
-    } else if (bps == 8) {
-        encoding = 2;
-        bytes_per_sample = 1;
-    } else if (bps == 16) {
-        encoding = 3;
-        bytes_per_sample = 2;
-    } else if (bps == 24) {
-        encoding = 4;
-        bytes_per_sample = 3;
+    } else if (bps == 8u) {
+        encoding = 2u;
+        bytes_per_sample = 1u;
+    } else if (bps == 16u) {
+        encoding = 3u;
+        bytes_per_sample = 2u;
+    } else if (bps == 24u) {
+        encoding = 4u;
+        bytes_per_sample = 3u;
     } else {
-        encoding = 5;
-        bytes_per_sample = 4;
+        encoding = 5u;
+        bytes_per_sample = 4u;
     }
 
     if (opts.comment.size() > 0xFFFFFFD0u) [[unlikely]] {
@@ -365,16 +437,16 @@ Result<Array<u8>> encode_au(const AudioView& view, const AudioEncodeOptions& opt
         for (u16 ch = 0; ch < view.channels; ++ch) {
             const usize idx = audio_detail::sample_index(t, ch, view.frames, view.channels, view.layout);
             if (use_float) {
-                if (bps == 32) {
+                if (bps == 32u) {
                     audio_detail::write_f32_be(out, audio_detail::view_sample_f32(view, idx));
                 } else {
                     audio_detail::write_f64_be(out, audio_detail::view_sample_f64(view, idx));
                 }
-            } else if (bps == 8) {
+            } else if (bps == 8u) {
                 out.push_back(as<u8>(audio_detail::view_sample_i8_pcm(view, idx)));
-            } else if (bps == 16) {
+            } else if (bps == 16u) {
                 audio_detail::write_u16_be(out, as<u16>(audio_detail::view_sample_i16_pcm(view, idx)));
-            } else if (bps == 24) {
+            } else if (bps == 24u) {
                 audio_detail::write_i24_be(out, audio_detail::view_sample_i24_pcm(view, idx));
             } else {
                 audio_detail::write_u32_be(out, as<u32>(audio_detail::view_sample_i32_pcm(view, idx)));

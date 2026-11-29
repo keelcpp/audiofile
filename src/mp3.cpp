@@ -9,9 +9,10 @@
 
 namespace keel::audiofile {
 
-bool is_mp3_bytes(ArrayRef<u8> bytes) noexcept {
-    if (bytes.size() < 4) return false;
-    const u8* d = bytes.data();
+bool is_mp3(const ByteReader& reader) noexcept {
+    u8 d[4]{};
+    auto r = reader.read_at(0ULL, MutArrayRef<u8>(d, sizeof(d)));
+    if (r.is_err() || r.value() < 4u) return false;
     if (d[0] == 'I' && d[1] == 'D' && d[2] == '3') return true;
     if (d[0] == 0xFFu && (d[1] & 0xE0u) == 0xE0u) {
         const u8 version = as<u8>((d[1] >> 3) & 0x03u);
@@ -157,103 +158,237 @@ void append_utf8_codepoint(String& out, u32 cp) {
 }
 
 struct Id3ParseResult {
-    usize audio_start = 0;
-    usize audio_end = 0;
+    u64 audio_start = 0;
+    u64 audio_end = 0;
     bool truncated_id3v2 = false;
     AudioMetadata metadata;
 };
 
-[[nodiscard]] Id3ParseResult parse_id3_tags(const u8* data, usize len, Allocator* alloc) {
+[[nodiscard]] Id3ParseResult parse_id3_tags(const ByteReader& reader, bool read_metadata, Allocator* alloc) {
+    const u64 file_len = reader.size();
     Id3ParseResult res;
-    res.audio_start = 0;
-    res.audio_end = len;
+    res.audio_start = 0ULL;
+    res.audio_end = file_len;
     res.metadata = AudioMetadata{String(alloc), String(alloc), String(alloc)};
 
-    if (len >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
-        const u8 major = data[3];
-        const u8 flags = data[5];
-        const u32 tag_size = read_syncsafe_u32(data + 6);
-        const usize footer_bytes = ((flags & 0x10u) != 0u) ? 10u : 0u;
-        const usize full_header = 10u + as<usize>(tag_size) + footer_bytes;
-        if (full_header > len) {
-            res.truncated_id3v2 = true;
-            res.audio_start = len;
-        } else {
-            res.audio_start = full_header;
-        }
-
-        const usize tag_end = keel::min(10u + as<usize>(tag_size), len);
-        usize pos = 10;
-
-        if ((flags & 0x40u) != 0u && major >= 3u && pos + 4 <= tag_end) {
-            const u32 ext_size = (major == 4u) ? read_syncsafe_u32(data + pos) : audio_detail::read_u32_be(data + pos);
-            if (major == 4u) {
-                pos = (ext_size >= 6u && ext_size <= tag_end - pos) ? (pos + ext_size) : tag_end;
+    if (file_len >= 10ULL) {
+        u8 hdr10[10]{};
+        if (reader.read_exact(0ULL, MutArrayRef<u8>(hdr10, sizeof(hdr10))).is_ok() &&
+            hdr10[0] == 'I' && hdr10[1] == 'D' && hdr10[2] == '3') {
+            const u8 major = hdr10[3];
+            const u8 flags = hdr10[5];
+            const u32 tag_size = read_syncsafe_u32(hdr10 + 6);
+            const u64 footer_bytes = ((flags & 0x10u) != 0u) ? 10ULL : 0ULL;
+            const u64 full_header = 10ULL + as<u64>(tag_size) + footer_bytes;
+            if (full_header > file_len) {
+                res.truncated_id3v2 = true;
+                res.audio_start = file_len;
             } else {
-                pos = (ext_size <= tag_end - (pos + 4u)) ? (pos + 4u + ext_size) : tag_end;
+                res.audio_start = full_header;
             }
-        }
 
-        if (major == 2u) {
-            while (pos + 6 <= tag_end) {
-                if (data[pos] == 0u) break;
-                const u8* fid = data + pos;
-                const u32 fsize = (as<u32>(data[pos + 3]) << 16) | (as<u32>(data[pos + 4]) << 8) |
-                                  as<u32>(data[pos + 5]);
-                pos += 6;
-                if (fsize > tag_end - pos) break;
-                if (fsize > 1u) {
-                    const u8 enc = data[pos];
-                    if (mem_eq(fid, "TT2", 3)) {
-                        res.metadata.title = decode_id3_text(data + pos + 1, fsize - 1u, enc, alloc);
-                    } else if (mem_eq(fid, "TP1", 3)) {
-                        res.metadata.artist = decode_id3_text(data + pos + 1, fsize - 1u, enc, alloc);
-                    } else if (mem_eq(fid, "COM", 3)) {
-                        res.metadata.comment = decode_id3_comment(data + pos + 1, fsize - 1u, enc, alloc);
+            if (read_metadata) {
+                const u64 tag_end = keel::min<u64>(10ULL + as<u64>(tag_size), file_len);
+                u64 pos = 10ULL;
+
+                if ((flags & 0x40u) != 0u && major >= 3u && pos + 4ULL <= tag_end) {
+                    u8 ext4[4]{};
+                    if (reader.read_exact(pos, MutArrayRef<u8>(ext4, sizeof(ext4))).is_ok()) {
+                        const u32 ext_size =
+                            (major == 4u) ? read_syncsafe_u32(ext4) : audio_detail::read_u32_be(ext4);
+                        if (major == 4u) {
+                            pos = (ext_size >= 6u && as<u64>(ext_size) <= tag_end - pos) ? (pos + as<u64>(ext_size))
+                                                                                         : tag_end;
+                        } else {
+                            pos = (as<u64>(ext_size) <= tag_end - (pos + 4ULL)) ? (pos + 4ULL + as<u64>(ext_size))
+                                                                                : tag_end;
+                        }
+                    } else {
+                        pos = tag_end;
                     }
                 }
-                pos += fsize;
-            }
-        } else {
-            while (pos + 10 <= tag_end) {
-                if (data[pos] == 0u) break;
-                const u8* fid = data + pos;
-                const u32 fsize =
-                    (major == 4u) ? read_syncsafe_u32(data + pos + 4) : audio_detail::read_u32_be(data + pos + 4);
-                pos += 10;
-                if (fsize > tag_end - pos) break;
-                if (fsize > 1u) {
-                    const u8 enc = data[pos];
-                    if (mem_eq(fid, "TIT2", 4)) {
-                        res.metadata.title = decode_id3_text(data + pos + 1, fsize - 1u, enc, alloc);
-                    } else if (mem_eq(fid, "TPE1", 4)) {
-                        res.metadata.artist = decode_id3_text(data + pos + 1, fsize - 1u, enc, alloc);
-                    } else if (mem_eq(fid, "COMM", 4)) {
-                        res.metadata.comment = decode_id3_comment(data + pos + 1, fsize - 1u, enc, alloc);
+
+                ArenaTemp scratch = get_scratch(alloc);
+                Array<u8> payload_buf(scratch.allocator());
+                constexpr u32 kMaxTextFrameBytes = 64u * 1024u;
+
+                if (major == 2u) {
+                    while (pos + 6ULL <= tag_end) {
+                        u8 fh[6]{};
+                        if (reader.read_exact(pos, MutArrayRef<u8>(fh, sizeof(fh))).is_err() || fh[0] == 0u) break;
+                        const u32 fsize = (as<u32>(fh[3]) << 16) | (as<u32>(fh[4]) << 8) | as<u32>(fh[5]);
+                        pos += 6ULL;
+                        if (as<u64>(fsize) > tag_end - pos) break;
+                        const bool is_tt2 = mem_eq(fh, "TT2", 3);
+                        const bool is_tp1 = mem_eq(fh, "TP1", 3);
+                        const bool is_com = mem_eq(fh, "COM", 3);
+                        if (fsize > 1u && fsize <= kMaxTextFrameBytes && (is_tt2 || is_tp1 || is_com)) {
+                            payload_buf.resize(as<usize>(fsize));
+                            if (reader.read_exact(pos, MutArrayRef<u8>(payload_buf.data(), as<usize>(fsize))).is_ok()) {
+                                const u8 enc = payload_buf[0];
+                                if (is_tt2) {
+                                    res.metadata.title =
+                                        decode_id3_text(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                } else if (is_tp1) {
+                                    res.metadata.artist =
+                                        decode_id3_text(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                } else {
+                                    res.metadata.comment =
+                                        decode_id3_comment(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                }
+                            }
+                        }
+                        pos += as<u64>(fsize);
+                    }
+                } else {
+                    while (pos + 10ULL <= tag_end) {
+                        u8 fh[10]{};
+                        if (reader.read_exact(pos, MutArrayRef<u8>(fh, sizeof(fh))).is_err() || fh[0] == 0u) break;
+                        const u32 fsize =
+                            (major == 4u) ? read_syncsafe_u32(fh + 4) : audio_detail::read_u32_be(fh + 4);
+                        pos += 10ULL;
+                        if (as<u64>(fsize) > tag_end - pos) break;
+                        const bool is_tit2 = mem_eq(fh, "TIT2", 4);
+                        const bool is_tpe1 = mem_eq(fh, "TPE1", 4);
+                        const bool is_comm = mem_eq(fh, "COMM", 4);
+                        if (fsize > 1u && fsize <= kMaxTextFrameBytes && (is_tit2 || is_tpe1 || is_comm)) {
+                            payload_buf.resize(as<usize>(fsize));
+                            if (reader.read_exact(pos, MutArrayRef<u8>(payload_buf.data(), as<usize>(fsize))).is_ok()) {
+                                const u8 enc = payload_buf[0];
+                                if (is_tit2) {
+                                    res.metadata.title =
+                                        decode_id3_text(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                } else if (is_tpe1) {
+                                    res.metadata.artist =
+                                        decode_id3_text(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                } else {
+                                    res.metadata.comment =
+                                        decode_id3_comment(payload_buf.data() + 1, as<usize>(fsize - 1u), enc, alloc);
+                                }
+                            }
+                        }
+                        pos += as<u64>(fsize);
                     }
                 }
-                pos += fsize;
             }
         }
     }
 
-    if (len >= 128 && len - 128 >= res.audio_start && mem_eq(data + (len - 128), "TAG", 3)) {
-        const u8* tag = data + (len - 128);
-        res.audio_end = len - 128;
-        if (res.metadata.title.empty()) {
-            res.metadata.title = audio_detail::make_trimmed_string(tag + 3, 30, alloc);
-        }
-        if (res.metadata.artist.empty()) {
-            res.metadata.artist = audio_detail::make_trimmed_string(tag + 33, 30, alloc);
-        }
-        if (res.metadata.comment.empty()) {
-            const usize comment_len = (tag[125] == 0u && tag[126] != 0u) ? 28u : 30u;
-            res.metadata.comment = audio_detail::make_trimmed_string(tag + 97, comment_len, alloc);
+    if (file_len >= 128ULL && file_len - 128ULL >= res.audio_start) {
+        u8 tag[128]{};
+        if (reader.read_exact(file_len - 128ULL, MutArrayRef<u8>(tag, sizeof(tag))).is_ok() &&
+            mem_eq(tag, "TAG", 3)) {
+            res.audio_end = file_len - 128ULL;
+            if (read_metadata) {
+                if (res.metadata.title.empty()) {
+                    res.metadata.title = audio_detail::make_trimmed_string(tag + 3, 30, alloc);
+                }
+                if (res.metadata.artist.empty()) {
+                    res.metadata.artist = audio_detail::make_trimmed_string(tag + 33, 30, alloc);
+                }
+                if (res.metadata.comment.empty()) {
+                    const usize comment_len = (tag[125] == 0u && tag[126] != 0u) ? 28u : 30u;
+                    res.metadata.comment = audio_detail::make_trimmed_string(tag + 97, comment_len, alloc);
+                }
+            }
         }
     }
 
     return res;
 }
+
+// Sliding window over ByteReader [start, end) — zero-copy for MemoryReader, 64 KiB streaming window for FileReader.
+class Mp3StreamWindow {
+public:
+    Mp3StreamWindow(const ByteReader& reader, u64 start, u64 end, Allocator* scratch_alloc,
+                    usize window_cap = 64u * 1024u)
+        : m_reader(&reader), m_pos(start), m_end(end), m_buf(scratch_alloc) {
+        const ArrayRef<u8> view = reader.contiguous_view();
+        if (!view.empty()) {
+            m_direct = true;
+            m_base = view.data();
+            const u64 view_len = as<u64>(view.size());
+            if (m_end > view_len) m_end = view_len;
+            if (m_pos > m_end) m_pos = m_end;
+        } else {
+            const u64 rem = (m_pos < m_end) ? (m_end - m_pos) : 0ULL;
+            const usize cap = (rem < as<u64>(window_cap)) ? as<usize>(rem) : window_cap;
+            if (cap > 0u) {
+                m_buf.resize(cap);
+            }
+            m_win_start = m_pos;
+            m_win_len = 0u;
+        }
+    }
+
+    [[nodiscard]] u64 pos() const noexcept { return m_pos; }
+    [[nodiscard]] u64 end() const noexcept { return m_end; }
+    [[nodiscard]] u64 remaining() const noexcept { return (m_pos < m_end) ? (m_end - m_pos) : 0ULL; }
+    [[nodiscard]] bool io_error() const noexcept { return m_io_error; }
+
+    void advance(u64 delta) noexcept {
+        if (delta >= remaining()) {
+            m_pos = m_end;
+        } else {
+            m_pos += delta;
+        }
+    }
+
+    // Ensures up to `min_needed` bytes starting at `m_pos` are contiguous in memory and returns a pointer + available length.
+    [[nodiscard]] ArrayRef<u8> peek(usize min_needed) noexcept {
+        const u64 rem = remaining();
+        if (rem == 0ULL) return {};
+        if (m_direct) {
+            return ArrayRef<u8>(m_base + as<usize>(m_pos), as<usize>(rem));
+        }
+
+        const usize want = (as<u64>(min_needed) < rem) ? min_needed : as<usize>(rem);
+        if (m_pos >= m_win_start && m_pos <= m_win_start + as<u64>(m_win_len)) {
+            const usize off = as<usize>(m_pos - m_win_start);
+            const usize avail = m_win_len - off;
+            if (avail >= want) {
+                return ArrayRef<u8>(m_buf.data() + off, avail);
+            }
+            if (avail > 0u && off > 0u) {
+                mem_move(m_buf.data(), m_buf.data() + off, avail);
+            }
+            m_win_start = m_pos;
+            m_win_len = avail;
+        } else {
+            m_win_start = m_pos;
+            m_win_len = 0u;
+        }
+
+        if (m_buf.size() < want) {
+            m_buf.resize(want);
+        }
+
+        const u64 file_off = m_win_start + as<u64>(m_win_len);
+        const u64 file_rem = (file_off < m_end) ? (m_end - file_off) : 0ULL;
+        const usize space = m_buf.size() - m_win_len;
+        const usize to_read = (as<u64>(space) < file_rem) ? space : as<usize>(file_rem);
+        if (to_read > 0u) {
+            auto r = m_reader->read_at(file_off, MutArrayRef<u8>(m_buf.data() + m_win_len, to_read));
+            if (r.is_err()) [[unlikely]] {
+                m_io_error = true;
+                return {};
+            }
+            m_win_len += r.value();
+        }
+        return ArrayRef<u8>(m_buf.data(), m_win_len);
+    }
+
+private:
+    const ByteReader* m_reader = nullptr;
+    const u8* m_base = nullptr;
+    u64 m_pos = 0ULL;
+    u64 m_end = 0ULL;
+    u64 m_win_start = 0ULL;
+    usize m_win_len = 0u;
+    Array<u8> m_buf;
+    bool m_direct = false;
+    bool m_io_error = false;
+};
 
 struct FrameHeader {
     u8 version = 0; // 0=2.5, 2=2, 3=1
@@ -338,45 +473,52 @@ struct FrameHeader {
     return hdr.frame_size >= 4u;
 }
 
-[[nodiscard]] bool find_first_frame(const u8* d, usize start, usize end, FrameHeader& out_hdr, usize& out_pos,
+[[nodiscard]] bool find_first_frame(Mp3StreamWindow& win, FrameHeader& out_hdr, u64& out_pos,
                                     u16& out_free_base) noexcept {
     constexpr usize kMaxFreeFormatFrameSize = 2304u;
+    constexpr usize kFreeFormatProbeWindow = 2u * kMaxFreeFormatFrameSize + 16u;
     out_free_base = 0u;
-    usize pos = start;
-    while (pos + 4u <= end) {
-        const u8* p = d + pos;
+    while (win.remaining() >= 4ULL) {
+        const ArrayRef<u8> chunk = win.peek(4u);
+        if (chunk.size() < 4u) return false;
+        const u8* p = chunk.data();
         if (!hdr_valid_raw(p)) {
-            ++pos;
+            win.advance(1ULL);
             continue;
         }
         const u8 br_idx = as<u8>((p[2] >> 4) & 0x0Fu);
         if (br_idx != 0u) {
-            if (parse_frame_header(p, end - pos, out_hdr, 0u)) {
-                out_pos = pos;
+            if (parse_frame_header(p, chunk.size(), out_hdr, 0u)) {
+                out_pos = win.pos();
                 return true;
             }
-            ++pos;
+            win.advance(1ULL);
             continue;
         }
-        // Free-format bitrate (bitrate_idx == 0): probe for consecutive matching headers to derive frame size.
-        const u8 layer = as<u8>((p[1] >> 1) & 0x03u);
-        const u32 pad0 = ((p[2] & 0x02u) != 0u) ? ((layer == 3u) ? 4u : 1u) : 0u;
-        const usize avail = end - pos;
+        // Free-format bitrate (bitrate_idx == 0): probe up to 2 frames ahead to derive frame size.
+        const ArrayRef<u8> probe = win.peek(kFreeFormatProbeWindow);
+        if (probe.size() < 4u) return false;
+        const u8* pp = probe.data();
+        const usize avail = probe.size();
+        const bool probe_reaches_end = (as<u64>(avail) == win.remaining());
+        const u8 layer = as<u8>((pp[1] >> 1) & 0x03u);
+        const u32 pad0 = ((pp[2] & 0x02u) != 0u) ? ((layer == 3u) ? 4u : 1u) : 0u;
         const usize max_k = keel::min<usize>(kMaxFreeFormatFrameSize, avail);
         for (usize k = 4u + pad0; k + 4u <= max_k; ++k) {
-            if (!hdr_compare_raw(p, p + k)) continue;
+            if (!hdr_compare_raw(pp, pp + k)) continue;
             const usize base = k - pad0;
             if (base < 4u || base > kMaxFreeFormatFrameSize) continue;
-            const u32 pad1 = ((p[k + 2u] & 0x02u) != 0u) ? ((layer == 3u) ? 4u : 1u) : 0u;
+            const u32 pad1 = ((pp[k + 2u] & 0x02u) != 0u) ? ((layer == 3u) ? 4u : 1u) : 0u;
             const usize next_off = k + base + pad1;
-            const bool confirmed = (next_off == avail) || (next_off + 4u <= avail && hdr_compare_raw(p, p + next_off));
-            if (confirmed && parse_frame_header(p, avail, out_hdr, as<u16>(base))) {
+            const bool confirmed = (probe_reaches_end && next_off == avail) ||
+                                   (next_off + 4u <= avail && hdr_compare_raw(pp, pp + next_off));
+            if (confirmed && parse_frame_header(pp, avail, out_hdr, as<u16>(base))) {
                 out_free_base = as<u16>(base);
-                out_pos = pos;
+                out_pos = win.pos();
                 return true;
             }
         }
-        ++pos;
+        win.advance(1ULL);
     }
     return false;
 }
@@ -1777,107 +1919,117 @@ void l12_apply_scf_384(const L12ScaleInfo& sci, const f32* scf, f32* dst) noexce
 } // namespace mp3_detail
 } // namespace
 
-Result<AudioInfo> peek_mp3(ArrayRef<u8> bytes, Allocator* alloc) {
-    if (bytes.size() < 4) [[unlikely]] {
+Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+    if (reader.size() < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    const u8* d = bytes.data();
-    const usize len = bytes.size();
-
-    mp3_detail::Id3ParseResult id3 = mp3_detail::parse_id3_tags(d, len, dst_alloc);
+    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    mp3_detail::Id3ParseResult id3 = mp3_detail::parse_id3_tags(reader, opts.read_metadata, dst_alloc);
     if (id3.truncated_id3v2) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    usize pos = id3.audio_start;
+    ArenaTemp scratch = get_scratch(dst_alloc);
+    mp3_detail::Mp3StreamWindow win(reader, id3.audio_start, id3.audio_end, scratch.allocator(), 16u * 1024u);
+
     mp3_detail::FrameHeader first_hdr{};
+    u64 first_pos = id3.audio_start;
     u16 free_format_base = 0u;
-    if (!mp3_detail::find_first_frame(d, id3.audio_start, id3.audio_end, first_hdr, pos, free_format_base)) [[unlikely]] {
-        return ErrorCode::InvalidData;
+    if (!mp3_detail::find_first_frame(win, first_hdr, first_pos, free_format_base)) [[unlikely]] {
+        return win.io_error() ? ErrorCode::IoError : ErrorCode::InvalidData;
     }
+
+    const ArrayRef<u8> first_frame_slice = win.peek(as<usize>(first_hdr.frame_size));
+    if (win.io_error()) [[unlikely]] {
+        return ErrorCode::IoError;
+    }
+    const mp3_detail::VbrHeaderInfo vbr =
+        mp3_detail::parse_vbr_header(first_frame_slice.data(), first_frame_slice.size(), first_hdr);
 
     const char* layer_str = (first_hdr.layer == 3u)
                                 ? "MPEG Layer I"
                                 : ((first_hdr.layer == 2u) ? "MPEG Layer II" : "MPEG Layer III");
-    AudioInfo info;
-    info.format = AudioFormat::Mp3;
-    info.compression_method = String(layer_str, dst_alloc);
-    info.channels = first_hdr.num_channels;
-    info.sample_rate = as<f64>(first_hdr.sample_rate);
-    info.bits_per_sample = 16;
-    info.bit_rate_kbps = first_hdr.bitrate;
-    info.metadata = keel::move(id3.metadata);
 
-    const mp3_detail::VbrHeaderInfo vbr = mp3_detail::parse_vbr_header(d + pos, id3.audio_end - pos, first_hdr);
+    Mp3Header out;
+    out.audio_start = id3.audio_start;
+    out.audio_end = id3.audio_end;
+    out.first_frame_offset = first_pos;
+    out.first_frame_size = first_hdr.frame_size;
+    out.samples_per_frame = first_hdr.samples_per_frame;
+    out.free_format_base = free_format_base;
+    out.mpeg_version = first_hdr.version;
+    out.layer = first_hdr.layer;
+    out.is_vbr_tag_frame = vbr.is_vbr_tag_frame;
+    out.has_vbr_frames = vbr.has_frames;
+    out.has_gapless = vbr.has_gapless;
+    out.vbr_total_frames = vbr.total_frames;
+    out.vbr_total_bytes = vbr.total_bytes;
+    out.enc_delay = as<u16>(vbr.enc_delay);
+    out.enc_padding = as<u16>(vbr.enc_padding);
+
+    out.info.format = AudioFormat::Mp3;
+    out.info.compression_method = String(layer_str, dst_alloc);
+    out.info.channels = first_hdr.num_channels;
+    out.info.sample_rate = as<f64>(first_hdr.sample_rate);
+    out.info.bits_per_sample = 16u;
+    out.info.bit_rate_kbps = first_hdr.bitrate;
+    out.info.metadata = keel::move(id3.metadata);
+
     if (vbr.has_frames) {
         u64 total = as<u64>(vbr.total_frames) * as<u64>(first_hdr.samples_per_frame);
         if (vbr.has_gapless) {
             const u64 trim = as<u64>(vbr.enc_delay) + as<u64>(vbr.enc_padding);
             total = (total > trim) ? (total - trim) : 0ULL;
         }
-        info.total_frames = total;
-        info.duration_sec = as<f64>(info.total_frames) / info.sample_rate;
-        if (info.duration_sec > 0.0) {
+        out.info.total_frames = total;
+        out.info.duration_sec = as<f64>(out.info.total_frames) / out.info.sample_rate;
+        if (out.info.duration_sec > 0.0) {
             const u64 stream_bytes =
-                vbr.has_bytes ? as<u64>(vbr.total_bytes) : as<u64>(id3.audio_end - pos);
-            info.bit_rate_kbps = audio_detail::safe_f64_to_u32(
-                keel::round((as<f64>(stream_bytes) * 8.0) / (info.duration_sec * 1000.0)));
+                vbr.has_bytes ? as<u64>(vbr.total_bytes) : (id3.audio_end - first_pos);
+            out.info.bit_rate_kbps = audio_detail::safe_f64_to_u32(
+                keel::round((as<f64>(stream_bytes) * 8.0) / (out.info.duration_sec * 1000.0)));
         }
-    } else if (info.bit_rate_kbps > 0 && id3.audio_end > pos) {
-        const usize audio_bytes = id3.audio_end - pos;
-        info.duration_sec =
-            as<f64>(as<u64>(audio_bytes) * 8ULL) / (as<f64>(info.bit_rate_kbps) * 1000.0);
-        info.total_frames = audio_detail::safe_f64_to_u64(info.duration_sec * info.sample_rate);
+    } else if (out.info.bit_rate_kbps > 0u && id3.audio_end > first_pos) {
+        const u64 audio_bytes = id3.audio_end - first_pos;
+        out.info.duration_sec =
+            as<f64>(audio_bytes * 8ULL) / (as<f64>(out.info.bit_rate_kbps) * 1000.0);
+        out.info.total_frames = audio_detail::safe_f64_to_u64(out.info.duration_sec * out.info.sample_rate);
     }
 
-    return info;
+    return out;
 }
 
-Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opts) {
+Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Header& hdr,
+                                        const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out) {
     if (opts.end_frame != Limits<u64>::kMax && opts.end_frame < opts.start_frame) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    if (bytes.size() < 4) [[unlikely]] {
+    if (hdr.info.format != AudioFormat::Mp3 || hdr.info.channels == 0u || hdr.info.channels > 2u ||
+        !(hdr.info.sample_rate > 0.0) || hdr.first_frame_size < 4u) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+    if (hdr.first_frame_offset > hdr.audio_end ||
+        as<u64>(hdr.first_frame_size) > hdr.audio_end - hdr.first_frame_offset) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
     Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
-    const u8* d = bytes.data();
-    const usize len = bytes.size();
+    const u16 num_channels = as<u16>(hdr.info.channels);
 
-    mp3_detail::Id3ParseResult id3 = mp3_detail::parse_id3_tags(d, len, dst_alloc);
-    if (id3.truncated_id3v2) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    usize pos = id3.audio_start;
-    mp3_detail::FrameHeader first_hdr{};
-    u16 free_format_base = 0u;
-    if (!mp3_detail::find_first_frame(d, id3.audio_start, id3.audio_end, first_hdr, pos, free_format_base)) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    if (pos + first_hdr.frame_size > id3.audio_end) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    const u16 num_channels = first_hdr.num_channels;
-    const f64 sample_rate = as<f64>(first_hdr.sample_rate);
-
-    const mp3_detail::VbrHeaderInfo vbr = mp3_detail::parse_vbr_header(d + pos, id3.audio_end - pos, first_hdr);
-    if (vbr.is_vbr_tag_frame) {
-        pos += first_hdr.frame_size;
+    u64 start_pos = hdr.first_frame_offset;
+    if (hdr.is_vbr_tag_frame) {
+        start_pos += as<u64>(hdr.first_frame_size);
     }
 
     // Standard ISO Layer III decoder delay (MDCT + polyphase filterbank = 529 samples).
     // When a LAME/Lavc gapless tag is present, trim (enc_delay + 529) at start and
     // max(0, enc_padding - 529) at end to match FFmpeg mp3float & MATLAB audioread length and phase.
     constexpr u64 kL3DecoderDelay = 529ULL;
-    const u64 trim_start = vbr.has_gapless ? (as<u64>(vbr.enc_delay) + kL3DecoderDelay) : 0ULL;
+    const u64 trim_start = hdr.has_gapless ? (as<u64>(hdr.enc_delay) + kL3DecoderDelay) : 0ULL;
     const u64 trim_end =
-        (vbr.has_gapless && as<u64>(vbr.enc_padding) > kL3DecoderDelay)
-            ? (as<u64>(vbr.enc_padding) - kL3DecoderDelay)
+        (hdr.has_gapless && as<u64>(hdr.enc_padding) > kL3DecoderDelay)
+            ? (as<u64>(hdr.enc_padding) - kL3DecoderDelay)
             : 0ULL;
 
     const u64 raw_start =
@@ -1897,44 +2049,54 @@ Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opt
     mp3_detail::L3Scratch* scratch = scratch_arena.arena().create<mp3_detail::L3Scratch>();
     dec->reset();
 
-    f32 frame_interleaved[1152 * 2]{};
-    u64 stream_cursor = 0;
+    mp3_detail::Mp3StreamWindow win(reader, start_pos, hdr.audio_end, scratch_arena.allocator(), 64u * 1024u);
 
-    while (pos + 4 <= id3.audio_end) {
-        mp3_detail::FrameHeader hdr{};
-        if (!mp3_detail::parse_frame_header(d + pos, id3.audio_end - pos, hdr, free_format_base)) {
-            ++pos;
+    f32 frame_interleaved[1152 * 2]{};
+    u64 stream_cursor = 0ULL;
+    bool stopped_early_with_vbr = false;
+
+    while (win.remaining() >= 4ULL) {
+        const ArrayRef<u8> hslice = win.peek(4u);
+        if (win.io_error()) [[unlikely]] return ErrorCode::IoError;
+        if (hslice.size() < 4u) break;
+
+        mp3_detail::FrameHeader fhdr{};
+        if (!mp3_detail::parse_frame_header(hslice.data(), hslice.size(), fhdr, hdr.free_format_base)) {
+            win.advance(1ULL);
             continue;
         }
-        if (pos + hdr.frame_size > id3.audio_end) {
-            if (stream_cursor == 0 && !vbr.is_vbr_tag_frame) [[unlikely]] {
+        if (as<u64>(fhdr.frame_size) > win.remaining()) {
+            if (stream_cursor == 0ULL && !hdr.is_vbr_tag_frame) [[unlikely]] {
                 return ErrorCode::EndOfFile;
             }
             break;
         }
 
         const u64 frame_start = stream_cursor;
-        const u64 frame_end = stream_cursor + as<u64>(hdr.samples_per_frame);
+        const u64 frame_end = stream_cursor + as<u64>(fhdr.samples_per_frame);
         const u64 win_lo = keel::max(frame_start, raw_start);
         const u64 win_hi = keel::min(frame_end, raw_end);
 
-        // Decode frames up to raw_end so bit reservoir, IMDCT overlap, and QMF state stay exact.
         if (frame_start < raw_end) {
+            const ArrayRef<u8> fslice = win.peek(as<usize>(fhdr.frame_size));
+            if (win.io_error()) [[unlikely]] return ErrorCode::IoError;
+            if (fslice.size() < as<usize>(fhdr.frame_size)) break;
+
             mem_zero(frame_interleaved, sizeof(frame_interleaved));
             const u32 decoded_samples =
-                (hdr.layer == 1u)
-                    ? mp3_detail::decode_l3_frame(*dec, *scratch, d + pos, hdr, frame_interleaved)
-                    : mp3_detail::decode_l12_frame(*dec, *scratch, d + pos, hdr, frame_interleaved);
+                (fhdr.layer == 1u)
+                    ? mp3_detail::decode_l3_frame(*dec, *scratch, fslice.data(), fhdr, frame_interleaved)
+                    : mp3_detail::decode_l12_frame(*dec, *scratch, fslice.data(), fhdr, frame_interleaved);
             if (win_hi > win_lo) {
                 const u64 add_count = win_hi - win_lo;
-                if (opts.max_frames > 0 && opts.max_frames <= Limits<u64>::kMax - trim_end &&
+                if (opts.max_frames > 0ULL && opts.max_frames <= Limits<u64>::kMax - trim_end &&
                     as<u64>(channel_pcm[0].size()) + add_count > opts.max_frames + trim_end) [[unlikely]] {
                     return ErrorCode::OutOfRange;
                 }
 
                 const usize local_off = as<usize>(win_lo - frame_start);
                 const usize local_cnt = as<usize>(add_count);
-                const u16 fch = hdr.num_channels;
+                const u16 fch = fhdr.num_channels;
                 for (u16 ch = 0; ch < num_channels; ++ch) {
                     const u16 src_ch = (ch < fch) ? ch : u16{0};
                     channel_pcm[ch].reserve(channel_pcm[ch].size() + local_cnt);
@@ -1945,14 +2107,19 @@ Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opt
                     }
                 }
             }
+        } else if (hdr.has_vbr_frames) {
+            stopped_early_with_vbr = true;
+            break;
         }
 
         stream_cursor = frame_end;
-        pos += hdr.frame_size;
+        win.advance(as<u64>(fhdr.frame_size));
     }
 
+    const u64 raw_total_samples =
+        stopped_early_with_vbr ? (as<u64>(hdr.vbr_total_frames) * as<u64>(hdr.samples_per_frame)) : stream_cursor;
     const u64 logical_total =
-        (stream_cursor > trim_start + trim_end) ? (stream_cursor - trim_start - trim_end) : 0ULL;
+        (raw_total_samples > trim_start + trim_end) ? (raw_total_samples - trim_start - trim_end) : 0ULL;
     const u64 max_valid_out = (logical_total > opts.start_frame) ? (logical_total - opts.start_frame) : 0ULL;
     if (as<u64>(channel_pcm[0].size()) > max_valid_out) {
         for (u16 ch = 0; ch < num_channels; ++ch) {
@@ -1961,40 +2128,51 @@ Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opt
     }
 
     const u64 out_frames = as<u64>(channel_pcm[0].size());
-    if (opts.max_frames > 0 && out_frames > opts.max_frames) [[unlikely]] {
+    if (opts.max_frames > 0ULL && out_frames > opts.max_frames) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
 
     const AudioSampleType out_type = opts.native_sample_type ? AudioSampleType::I16 : AudioSampleType::F64;
 
-    AudioBuffer res;
-    res.sample_rate = sample_rate;
-    res.bits_per_sample = 16;
-    res.channels = num_channels;
-    res.frames = out_frames;
-    res.total_source_frames = logical_total;
-    res.sample_type = out_type;
-    res.layout = opts.layout;
-    res.metadata = keel::move(id3.metadata);
-
-    if (out_frames == 0) {
-        res.data = Array<u8>(dst_alloc);
-        return res;
+    AudioDecodeInfo out_info;
+    out_info.sample_rate = hdr.info.sample_rate;
+    out_info.bits_per_sample = 16u;
+    out_info.channels = num_channels;
+    out_info.frames = out_frames;
+    out_info.total_source_frames = logical_total;
+    out_info.sample_type = out_type;
+    out_info.layout = opts.layout;
+    if (opts.read_metadata) {
+        out_info.metadata = hdr.info.metadata.clone(dst_alloc);
     }
 
-    KEEL_TRY_ASSIGN(res.data, audio_detail::alloc_sample_buffer(out_frames, num_channels, out_type, dst_alloc));
+    if (out_frames == 0ULL) {
+        return out_info;
+    }
 
+    KEEL_TRY_ASSIGN(MutArrayRef<u8> out_bytes,
+                    audio_detail::request_output_buffer(alloc_out, out_frames, num_channels, out_type));
+
+    const usize nf = as<usize>(out_frames);
     if (!opts.native_sample_type) {
-        f64* dst = res.samples_f64().data();
-        for (u16 ch = 0; ch < num_channels; ++ch) {
-            const f32* src = channel_pcm[ch].data();
-            for (u64 t = 0; t < out_frames; ++t) {
-                dst[audio_detail::sample_index(t, ch, out_frames, num_channels, opts.layout)] =
-                    as<f64>(src[as<usize>(t)]);
+        f64* dst = reinterpret_cast<f64*>(out_bytes.data());
+        if (opts.layout == AudioChannelLayout::Planar) {
+            for (u16 ch = 0; ch < num_channels; ++ch) {
+                const f32* src = channel_pcm[ch].data();
+                f64* d = dst + as<usize>(ch) * nf;
+                for (usize t = 0; t < nf; ++t) {
+                    d[t] = as<f64>(src[t]);
+                }
+            }
+        } else {
+            for (usize t = 0; t < nf; ++t) {
+                for (u16 ch = 0; ch < num_channels; ++ch) {
+                    dst[t * as<usize>(num_channels) + as<usize>(ch)] = as<f64>(channel_pcm[ch][t]);
+                }
             }
         }
     } else {
-        i16* dst = res.samples_i16().data();
+        i16* dst = reinterpret_cast<i16*>(out_bytes.data());
         for (u16 ch = 0; ch < num_channels; ++ch) {
             const f32* src = channel_pcm[ch].data();
             for (u64 t = 0; t < out_frames; ++t) {
@@ -2005,7 +2183,18 @@ Result<AudioBuffer> decode_mp3(ArrayRef<u8> bytes, const AudioDecodeOptions& opt
         }
     }
 
-    return res;
+    return out_info;
+}
+
+Result<AudioBuffer> decode_mp3(const ByteReader& reader, const Mp3Header& hdr, const AudioDecodeOptions& opts) {
+    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
+        return decode_mp3_into(reader, hdr, opts, alloc_out);
+    });
+}
+
+Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts) {
+    KEEL_TRY_ASSIGN(Mp3Header hdr, read_mp3_header(reader, AudioHeaderOptions{opts.read_metadata, opts.allocator}));
+    return decode_mp3(reader, hdr, opts);
 }
 
 } // namespace keel::audiofile

@@ -18,9 +18,71 @@ MidiInfo MidiInfo::clone(Allocator* alloc) const {
     return copy;
 }
 
-bool is_midi_bytes(ArrayRef<u8> bytes) noexcept {
-    if (bytes.size() < 8) return false;
-    return mem_eq(bytes.data(), "MThd", 4);
+bool is_midi(const ByteReader& reader) noexcept {
+    u8 hdr[8]{};
+    auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err() || r.value() < 8u) return false;
+    return mem_eq(hdr, "MThd", 4);
+}
+
+Result<MidiHeader> read_midi_header(const ByteReader& reader) noexcept {
+    const u64 file_len = reader.size();
+    if (file_len < 8ULL) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    u8 hdr[14]{};
+    const auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err()) [[unlikely]] {
+        return r.error();
+    }
+    if (r.value() < 8u) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    if (!mem_eq(hdr, "MThd", 4)) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+    if (r.value() < 14u) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+
+    const u32 header_len = audio_detail::read_u32_be(hdr + 4);
+    if (header_len < 6u) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+    if (as<u64>(header_len) > file_len - 8ULL) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+
+    const u16 format = audio_detail::read_u16_be(hdr + 8);
+    const u16 num_tracks = audio_detail::read_u16_be(hdr + 10);
+    const u16 raw_div = audio_detail::read_u16_be(hdr + 12);
+    if (format > 2u) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+
+    MidiHeader out;
+    out.format = format;
+    out.num_tracks = num_tracks;
+    out.tracks_offset = 8ULL + as<u64>(header_len);
+
+    if ((raw_div & 0x8000u) == 0u) {
+        if (raw_div == 0u) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        out.ticks_per_quarter_note = raw_div;
+    } else {
+        const i8 fps_neg = as<i8>((raw_div >> 8) & 0xFFu);
+        const u8 sub_ticks = as<u8>(raw_div & 0xFFu);
+        if ((fps_neg != -24 && fps_neg != -25 && fps_neg != -29 && fps_neg != -30) || sub_ticks == 0u) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        out.ticks_per_quarter_note = 0u;
+        out.is_smpte = true;
+        const f64 smpte_fps = (fps_neg == -29) ? 29.97 : as<f64>(-as<i32>(fps_neg));
+        out.smpte_sec_per_tick = 1.0 / (smpte_fps * as<f64>(sub_ticks));
+    }
+
+    return out;
 }
 
 namespace {
@@ -107,52 +169,10 @@ struct ParsedSmf {
     Array<MidiNote> notes;
 };
 
-[[nodiscard]] Result<ParsedSmf> parse_smf(ArrayRef<u8> bytes, bool build_notes, Allocator* dst_alloc) {
-    if (bytes.size() < 8) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-    if (!is_midi_bytes(bytes)) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    if (bytes.size() < 14) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    const u8* d = bytes.data();
-    const usize len = bytes.size();
-    const u32 header_len = audio_detail::read_u32_be(d + 4);
-    if (header_len < 6u) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    if (header_len > len - 8u) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-
-    const u16 format = audio_detail::read_u16_be(d + 8);
-    const u16 num_tracks = audio_detail::read_u16_be(d + 10);
-    const u16 raw_div = audio_detail::read_u16_be(d + 12);
-    if (format > 2u) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-
-    u16 tpqn = 0u;
-    bool is_smpte = false;
-    f64 smpte_sec_per_tick = 0.0;
-    if ((raw_div & 0x8000u) == 0u) {
-        if (raw_div == 0u) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
-        tpqn = raw_div;
-    } else {
-        const i8 fps_neg = as<i8>((raw_div >> 8) & 0xFFu);
-        const u8 sub_ticks = as<u8>(raw_div & 0xFFu);
-        if ((fps_neg != -24 && fps_neg != -25 && fps_neg != -29 && fps_neg != -30) || sub_ticks == 0u) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
-        is_smpte = true;
-        const f64 smpte_fps = (fps_neg == -29) ? 29.97 : as<f64>(-as<i32>(fps_neg));
-        smpte_sec_per_tick = 1.0 / (smpte_fps * as<f64>(sub_ticks));
-    }
+[[nodiscard]] Result<ParsedSmf> parse_smf(const ByteReader& reader, bool build_notes, Allocator* dst_alloc) {
+    KEEL_TRY_ASSIGN(const MidiHeader hdr, read_midi_header(reader));
+    const u64 file_len = reader.size();
+    const ArrayRef<u8> view = reader.contiguous_view();
 
     ArenaTemp scratch = get_scratch(dst_alloc);
     Arena& arena = scratch.arena();
@@ -165,34 +185,57 @@ struct ParsedSmf {
     ActiveNoteQueue* active_slots = build_notes ? arena.alloc_array<ActiveNoteQueue>(16u * 128u) : nullptr;
     ActiveNoteNode* free_list = nullptr;
 
-    usize pos = 8u + as<usize>(header_len);
-    u64 max_tick = 0;
-    u64 note_on_count = 0;
+    Array<u8> trk_buf(scratch.allocator());
+
+    u64 file_pos = hdr.tracks_offset;
+    u64 max_tick = 0ULL;
+    u64 note_on_count = 0ULL;
     String first_track_name(dst_alloc);
 
-    for (u16 trk = 0; trk < num_tracks; ++trk) {
-        if (pos + 8u > len) [[unlikely]] {
+    for (u16 trk = 0; trk < hdr.num_tracks; ++trk) {
+        if (file_pos + 8ULL > file_len) [[unlikely]] {
             return ErrorCode::EndOfFile;
         }
-        if (!mem_eq(d + pos, "MTrk", 4)) [[unlikely]] {
+        u8 thdr[8]{};
+        const Error terr = reader.read_exact(file_pos, MutArrayRef<u8>(thdr, sizeof(thdr)));
+        if (terr.is_err()) [[unlikely]] {
+            return terr;
+        }
+        if (!mem_eq(thdr, "MTrk", 4)) [[unlikely]] {
             return ErrorCode::InvalidData;
         }
-        const u32 trk_len = audio_detail::read_u32_be(d + pos + 4);
-        pos += 8u;
-        if (trk_len > len - pos) [[unlikely]] {
+        const u32 trk_len = audio_detail::read_u32_be(thdr + 4);
+        file_pos += 8ULL;
+        if (as<u64>(trk_len) > file_len - file_pos) [[unlikely]] {
             return ErrorCode::EndOfFile;
         }
-        const usize trk_end = pos + as<usize>(trk_len);
+
+        const u8* d = nullptr;
+        const usize trk_end = as<usize>(trk_len);
+        if (!view.empty()) {
+            d = view.data() + as<usize>(file_pos);
+        } else {
+            trk_buf.resize(trk_end);
+            if (trk_end > 0u) {
+                const Error rerr = reader.read_exact(file_pos, MutArrayRef<u8>(trk_buf.data(), trk_end));
+                if (rerr.is_err()) [[unlikely]] {
+                    return rerr;
+                }
+            }
+            d = trk_buf.data();
+        }
+        file_pos += as<u64>(trk_len);
 
         if (build_notes) {
             mem_zero(active_slots, sizeof(ActiveNoteQueue) * 16u * 128u);
         }
 
-        u64 current_tick = 0;
-        u8 running_status = 0;
+        usize pos = 0u;
+        u64 current_tick = 0ULL;
+        u8 running_status = 0u;
 
         while (pos < trk_end) {
-            u32 dt = 0;
+            u32 dt = 0u;
             const ErrorCode dt_ec = read_vlq(d, trk_end, pos, dt);
             if (dt_ec != ErrorCode::Ok) [[unlikely]] {
                 return dt_ec;
@@ -208,7 +251,7 @@ struct ParsedSmf {
                 if (status <= 0xEFu) {
                     running_status = status;
                 } else if (status <= 0xF7u) {
-                    running_status = 0;
+                    running_status = 0u;
                 }
             } else {
                 if (running_status == 0u) [[unlikely]] {
@@ -222,7 +265,7 @@ struct ParsedSmf {
                     return ErrorCode::EndOfFile;
                 }
                 const u8 meta_type = d[pos++];
-                u32 meta_len = 0;
+                u32 meta_len = 0u;
                 const ErrorCode ml_ec = read_vlq(d, trk_end, pos, meta_len);
                 if (ml_ec != ErrorCode::Ok) [[unlikely]] {
                     return ml_ec;
@@ -231,20 +274,18 @@ struct ParsedSmf {
                     return ErrorCode::EndOfFile;
                 }
                 if (meta_type == 0x51u && meta_len == 3u) {
-                    const u32 us = (as<u32>(d[pos]) << 16) | (as<u32>(d[pos + 1]) << 8) |
-                                   as<u32>(d[pos + 2]);
+                    const u32 us = (as<u32>(d[pos]) << 16) | (as<u32>(d[pos + 1]) << 8) | as<u32>(d[pos + 2]);
                     if (us > 0u) {
                         raw_tempos.push_back(RawTempoEvent{current_tick, tempo_order++, us});
                     }
                 } else if (meta_type == 0x03u && meta_len > 0u && first_track_name.empty()) {
                     first_track_name = audio_detail::make_trimmed_string(d + pos, meta_len, dst_alloc);
                 } else if (meta_type == 0x2Fu) {
-                    pos = trk_end;
                     break;
                 }
                 pos += meta_len;
             } else if (status == 0xF0u || status == 0xF7u) {
-                u32 sysex_len = 0;
+                u32 sysex_len = 0u;
                 const ErrorCode sl_ec = read_vlq(d, trk_end, pos, sysex_len);
                 if (sl_ec != ErrorCode::Ok) [[unlikely]] {
                     return sl_ec;
@@ -254,7 +295,6 @@ struct ParsedSmf {
                 }
                 pos += sysex_len;
             } else if (status >= 0xF1u) {
-                // System Common / Real-Time single/multi-byte messages inside stream
                 if (status == 0xF2u) {
                     if (trk_end - pos < 2u) return ErrorCode::EndOfFile;
                     pos += 2u;
@@ -269,7 +309,7 @@ struct ParsedSmf {
                     return ErrorCode::EndOfFile;
                 }
                 const u8 d1 = as<u8>(d[pos++] & 0x7Fu);
-                u8 d2 = 0;
+                u8 d2 = 0u;
                 if (msg_type != 0xC0u && msg_type != 0xD0u) {
                     if (pos >= trk_end) [[unlikely]] {
                         return ErrorCode::EndOfFile;
@@ -319,7 +359,6 @@ struct ParsedSmf {
             }
         }
 
-        // Close any dangling Note-On events cleanly at the track's End of Track tick.
         if (build_notes) {
             for (u8 ch = 0; ch < 16u; ++ch) {
                 for (u8 note = 0; note < 128u; ++note) {
@@ -341,7 +380,6 @@ struct ParsedSmf {
         if (current_tick > max_tick) {
             max_tick = current_tick;
         }
-        pos = trk_end;
     }
 
     keel::sort(raw_tempos, [](const RawTempoEvent& a, const RawTempoEvent& b) {
@@ -360,23 +398,24 @@ struct ParsedSmf {
             const TempoSegment& prev = segments.back();
             const u64 dt = ev.tick - prev.tick;
             const f64 sec_per_tick =
-                is_smpte ? smpte_sec_per_tick : ((as<f64>(prev.us_per_quarter) / 1000000.0) / as<f64>(tpqn));
+                hdr.is_smpte ? hdr.smpte_sec_per_tick
+                             : ((as<f64>(prev.us_per_quarter) / 1000000.0) / as<f64>(hdr.ticks_per_quarter_note));
             segments.push_back(
                 TempoSegment{ev.tick, prev.time_sec + as<f64>(dt) * sec_per_tick, ev.us_per_quarter});
         }
     }
 
     auto resolve_sec = [&](u64 tick) noexcept -> f64 {
-        if (is_smpte) {
-            return as<f64>(tick) * smpte_sec_per_tick;
+        if (hdr.is_smpte) {
+            return as<f64>(tick) * hdr.smpte_sec_per_tick;
         }
-        return tick_to_seconds(tick, segments.as_ref(), tpqn);
+        return tick_to_seconds(tick, segments.as_ref(), hdr.ticks_per_quarter_note);
     };
 
     ParsedSmf out;
-    out.format = format;
-    out.num_tracks = num_tracks;
-    out.tpqn = tpqn;
+    out.format = hdr.format;
+    out.num_tracks = hdr.num_tracks;
+    out.tpqn = hdr.ticks_per_quarter_note;
     out.initial_tempo_bpm = 60000000.0 / as<f64>(segments[0].us_per_quarter);
     out.duration_sec = resolve_sec(max_tick);
     out.note_on_count = note_on_count;
@@ -408,9 +447,9 @@ struct ParsedSmf {
 } // namespace midi_detail
 } // namespace
 
-Result<MidiInfo> peek_midi(ArrayRef<u8> bytes, Allocator* alloc) {
+Result<MidiInfo> read_midi_info(const ByteReader& reader, Allocator* alloc) {
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    KEEL_TRY_ASSIGN(midi_detail::ParsedSmf smf, midi_detail::parse_smf(bytes, false, dst_alloc));
+    KEEL_TRY_ASSIGN(midi_detail::ParsedSmf smf, midi_detail::parse_smf(reader, false, dst_alloc));
 
     MidiInfo info;
     info.format = smf.format;
@@ -423,9 +462,9 @@ Result<MidiInfo> peek_midi(ArrayRef<u8> bytes, Allocator* alloc) {
     return info;
 }
 
-Result<Array<MidiNote>> decode_midi(ArrayRef<u8> bytes, Allocator* alloc) {
+Result<Array<MidiNote>> decode_midi(const ByteReader& reader, Allocator* alloc) {
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    KEEL_TRY_ASSIGN(midi_detail::ParsedSmf smf, midi_detail::parse_smf(bytes, true, dst_alloc));
+    KEEL_TRY_ASSIGN(midi_detail::ParsedSmf smf, midi_detail::parse_smf(reader, true, dst_alloc));
     return keel::move(smf.notes);
 }
 
@@ -457,7 +496,7 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
     ArenaTemp scratch = get_scratch(dst_alloc);
     ArenaArray<MidiOutEvent> events(scratch.arena(), notes.size() * 2u);
 
-    u32 order_seq = 0;
+    u32 order_seq = 0u;
     for (usize i = 0; i < notes.size(); ++i) {
         const MidiNote& n = notes[i];
         if (n.channel > 15u || n.note_number > 127u || n.velocity > 127u) [[unlikely]] {
@@ -497,13 +536,12 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
         if (a.tick != b.tick) return a.tick < b.tick;
         const u8 ta = as<u8>(a.status & 0xF0u);
         const u8 tb = as<u8>(b.status & 0xF0u);
-        if (ta != tb) return ta < tb; // Note-Off (0x80) before Note-On (0x90) at identical tick
+        if (ta != tb) return ta < tb;
         return a.order < b.order;
     });
 
     ArenaArray<u8> trk_payload(scratch.arena(), events.size() * 4u + 16u);
 
-    // Tempo Meta Event at tick 0
     midi_detail::write_vlq(trk_payload, 0u);
     trk_payload.push_back(0xFFu);
     trk_payload.push_back(0x51u);
@@ -512,7 +550,7 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
     trk_payload.push_back(as<u8>((us_per_quarter >> 8) & 0xFFu));
     trk_payload.push_back(as<u8>(us_per_quarter & 0xFFu));
 
-    u64 last_tick = 0;
+    u64 last_tick = 0ULL;
     for (usize i = 0; i < events.size(); ++i) {
         const MidiOutEvent& ev = events[i];
         const u64 delta = ev.tick - last_tick;
@@ -526,7 +564,6 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
         last_tick = ev.tick;
     }
 
-    // End-of-Track Meta Event
     midi_detail::write_vlq(trk_payload, 0u);
     trk_payload.push_back(0xFFu);
     trk_payload.push_back(0x2Fu);
@@ -539,8 +576,8 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
     Array<u8> out = Array<u8>::with_capacity(22u + trk_payload.size(), dst_alloc);
     audio_detail::write_fourcc(out, "MThd");
     audio_detail::write_u32_be(out, 6u);
-    audio_detail::write_u16_be(out, 0u); // SMF Format 0
-    audio_detail::write_u16_be(out, 1u); // 1 track
+    audio_detail::write_u16_be(out, 0u);
+    audio_detail::write_u16_be(out, 1u);
     audio_detail::write_u16_be(out, opts.ticks_per_quarter_note);
 
     audio_detail::write_fourcc(out, "MTrk");
@@ -550,22 +587,28 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
     return out;
 }
 
-Result<MidiInfo> peek_midi_file(StringRef path, Allocator* alloc) {
+Result<MidiHeader> read_midi_header_file(StringRef path) noexcept {
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    ArenaTemp scratch = get_scratch(alloc);
-    KEEL_TRY_ASSIGN(Array<u8> file_bytes, fs_read_file(path, scratch.allocator()));
-    return peek_midi(file_bytes, alloc);
+    KEEL_TRY_ASSIGN(FileReader reader, FileReader::open(path));
+    return read_midi_header(reader);
+}
+
+Result<MidiInfo> read_midi_info_file(StringRef path, Allocator* alloc) {
+    if (path.empty()) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    KEEL_TRY_ASSIGN(FileReader reader, FileReader::open(path));
+    return read_midi_info(reader, alloc);
 }
 
 Result<Array<MidiNote>> read_midi(StringRef path, Allocator* alloc) {
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    ArenaTemp scratch = get_scratch(alloc);
-    KEEL_TRY_ASSIGN(Array<u8> file_bytes, fs_read_file(path, scratch.allocator()));
-    return decode_midi(file_bytes, alloc);
+    KEEL_TRY_ASSIGN(FileReader reader, FileReader::open(path));
+    return decode_midi(reader, alloc);
 }
 
 Error write_midi(StringRef path, ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts) {
