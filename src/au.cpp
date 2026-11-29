@@ -17,7 +17,7 @@ namespace au_detail {
 struct AuEncodingSpec {
     u16 bits_per_sample = 0;
     u32 bytes_per_sample = 0;
-    AudioSampleType native_type = AudioSampleType::F64;
+    SampleFormat native_type = SampleFormat::F64;
     StringRef label{};
     bool supported = false;
 };
@@ -25,25 +25,25 @@ struct AuEncodingSpec {
 [[nodiscard]] AuEncodingSpec describe_au_encoding(u32 encoding) noexcept {
     switch (encoding) {
         case 1u:
-            return {8u, 1u, AudioSampleType::I16, "Mu-law", true};
+            return {8u, 1u, SampleFormat::I16, "Mu-law", true};
         case 2u:
-            return {8u, 1u, AudioSampleType::I8, "Linear 8-bit PCM", true};
+            return {8u, 1u, SampleFormat::I8, "Linear 8-bit PCM", true};
         case 3u:
-            return {16u, 2u, AudioSampleType::I16, "Linear 16-bit PCM", true};
+            return {16u, 2u, SampleFormat::I16, "Linear 16-bit PCM", true};
         case 4u:
-            return {24u, 3u, AudioSampleType::I32, "Linear 24-bit PCM", true};
+            return {24u, 3u, SampleFormat::I32, "Linear 24-bit PCM", true};
         case 5u:
-            return {32u, 4u, AudioSampleType::I32, "Linear 32-bit PCM", true};
+            return {32u, 4u, SampleFormat::I32, "Linear 32-bit PCM", true};
         case 6u:
-            return {32u, 4u, AudioSampleType::F32, "IEEE 32-bit Float", true};
+            return {32u, 4u, SampleFormat::F32, "IEEE 32-bit Float", true};
         case 7u:
-            return {64u, 8u, AudioSampleType::F64, "IEEE 64-bit Float", true};
+            return {64u, 8u, SampleFormat::F64, "IEEE 64-bit Float", true};
         case 27u:
-            return {8u, 1u, AudioSampleType::I16, "A-law", true};
+            return {8u, 1u, SampleFormat::I16, "A-law", true};
         default:
             break;
     }
-    return {0u, 2u, AudioSampleType::F64, {}, false};
+    return {0u, 2u, SampleFormat::F64, {}, false};
 }
 
 [[nodiscard]] String parse_au_annotation(const ByteReader& reader, u32 data_offset, Allocator* alloc) {
@@ -81,10 +81,10 @@ struct AuEncodingSpec {
 
 template <typename OutT, typename SampleDecodeFn>
 inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                               usize frame_stride, usize bytes_per_sample, AudioChannelLayout layout, OutT* dst,
+                               usize frame_stride, usize bytes_per_sample, ChannelLayout layout, OutT* dst,
                                SampleDecodeFn&& decode_sample) noexcept {
     const usize n = as<usize>(chunk_frames);
-    if (layout == AudioChannelLayout::Planar) {
+    if (layout == ChannelLayout::Planar) {
         const usize stride_out = as<usize>(total_frames);
         const usize base_off = as<usize>(out_off);
         const u8* p = raw;
@@ -201,7 +201,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
 
     KEEL_TRY_ASSIGN(const audio_detail::FrameWindow win, audio_detail::compute_frame_window(available_frames, opts));
 
-    const AudioSampleType out_type = opts.native_sample_type ? hdr.native_sample_type : AudioSampleType::F64;
+    const SampleFormat out_type = opts.native_sample_type ? hdr.native_sample_type : SampleFormat::F64;
     Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
 
     AudioDecodeInfo dec;
@@ -235,7 +235,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
 
     const u64 start_byte = hdr.data_offset + win.start * as<u64>(block_align);
     const u64 nframes = win.count;
-    const AudioChannelLayout layout = opts.layout;
+    const ChannelLayout layout = opts.layout;
     const u32 encoding = hdr.encoding;
 
     ArenaTemp scratch = get_scratch(dst_alloc);
@@ -279,7 +279,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
             default:
                 return ErrorCode::NotSupported;
         }
-    } else if (out_type == AudioSampleType::I8) {
+    } else if (out_type == SampleFormat::I8) {
         i8* dst = reinterpret_cast<i8*>(out_bytes.data());
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),
@@ -287,7 +287,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
                 au_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, block_align, 1u, layout, dst,
                                               [](const u8* s) noexcept { return as<i8>(*s); });
             });
-    } else if (out_type == AudioSampleType::I16) {
+    } else if (out_type == SampleFormat::I16) {
         i16* dst = reinterpret_cast<i16*>(out_bytes.data());
         auto run_i16 = [&](usize elem_bytes, auto&& fn) {
             stream_ec = audio_detail::stream_raw_frames(
@@ -304,7 +304,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
         } else {
             run_i16(2u, [](const u8* s) noexcept { return audio_detail::read_i16_be(s); });
         }
-    } else if (out_type == AudioSampleType::I32) {
+    } else if (out_type == SampleFormat::I32) {
         i32* dst = reinterpret_cast<i32*>(out_bytes.data());
         if (encoding == 4u) {
             stream_ec = audio_detail::stream_raw_frames(
@@ -321,7 +321,7 @@ Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader&
                                                   [](const u8* s) noexcept { return audio_detail::read_i32_be(s); });
                 });
         }
-    } else if (out_type == AudioSampleType::F32) {
+    } else if (out_type == SampleFormat::F32) {
         f32* dst = reinterpret_cast<f32*>(out_bytes.data());
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),

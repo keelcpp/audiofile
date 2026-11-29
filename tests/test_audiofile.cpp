@@ -6,6 +6,7 @@
 #include "keel/fs.h"
 #include "keel/math.h"
 #include "keel/memory.h"
+#include "keel/static_array.h"
 
 using namespace keel;
 using namespace keel::audiofile;
@@ -230,12 +231,12 @@ usize write_flac_frame_header(FlacBitWriter& bw, u32 frame_idx, u32 block_size, 
 // 1. Format Sniffing & Basic Utilities
 // ============================================================================
 void test_sniffing_and_helpers() {
-    TEST_CHECK(audio_sample_size(AudioSampleType::U8) == 1);
-    TEST_CHECK(audio_sample_size(AudioSampleType::I8) == 1);
-    TEST_CHECK(audio_sample_size(AudioSampleType::I16) == 2);
-    TEST_CHECK(audio_sample_size(AudioSampleType::I32) == 4);
-    TEST_CHECK(audio_sample_size(AudioSampleType::F32) == 4);
-    TEST_CHECK(audio_sample_size(AudioSampleType::F64) == 8);
+    TEST_CHECK(sample_format_bytes(SampleFormat::U8) == 1);
+    TEST_CHECK(sample_format_bytes(SampleFormat::I8) == 1);
+    TEST_CHECK(sample_format_bytes(SampleFormat::I16) == 2);
+    TEST_CHECK(sample_format_bytes(SampleFormat::I32) == 4);
+    TEST_CHECK(sample_format_bytes(SampleFormat::F32) == 4);
+    TEST_CHECK(sample_format_bytes(SampleFormat::F64) == 8);
 
     TEST_CHECK(audio_format_name(AudioFormat::Wav) == "wav");
     TEST_CHECK(audio_format_name(AudioFormat::Flac) == "flac");
@@ -289,7 +290,7 @@ void test_wav_codec() {
         planar_in[keel::as<usize>(1 * frames + t)] = -0.5 * keel::cos(2.0 * kPi * 880.0 * keel::as<f64>(t) / fs);
     }
 
-    AudioView view_planar = AudioView::from_f64(planar_in, frames, 2, fs, AudioChannelLayout::Planar);
+    AudioView view_planar = AudioView::from_f64(planar_in, frames, 2, fs, ChannelLayout::Planar);
     auto wav16 = encode_wav(view_planar,
                             AudioEncodeOptions{
                                 .bits_per_sample = 16,
@@ -315,10 +316,10 @@ void test_wav_codec() {
     TEST_CHECK(hdr->frame_stride == 4u && hdr->is_seekable);
 
     // Decode Interleaved normalized F64
-    auto dec_inter = decode_wav(wav16_r, AudioDecodeOptions{.layout = AudioChannelLayout::Interleaved});
+    auto dec_inter = decode_wav(wav16_r, AudioDecodeOptions{.layout = ChannelLayout::Interleaved});
     TEST_CHECK(dec_inter.is_ok());
     TEST_CHECK(dec_inter->frames == frames && dec_inter->channels == 2);
-    TEST_CHECK(dec_inter->sample_type == AudioSampleType::F64);
+    TEST_CHECK(dec_inter->sample_type == SampleFormat::F64);
     TEST_CHECK(dec_inter->metadata.title == "Sine Wave");
     ArrayRef<f64> s_inter = dec_inter->samples_f64();
     for (u64 t = 0; t < frames; ++t) {
@@ -331,7 +332,7 @@ void test_wav_codec() {
                                 AudioDecodeOptions{
                                     .start_frame = 100,
                                     .end_frame = 200,
-                                    .layout = AudioChannelLayout::Planar,
+                                    .layout = ChannelLayout::Planar,
                                 });
     TEST_CHECK(dec_slice.is_ok());
     TEST_CHECK(dec_slice->frames == 100 && dec_slice->total_source_frames == frames);
@@ -354,7 +355,7 @@ void test_wav_codec() {
     TEST_CHECK(b8.is_ok());
     auto d8_nat = decode_wav(MemoryReader(*b8), AudioDecodeOptions{.native_sample_type = true});
     auto d8_f64 = decode_wav(MemoryReader(*b8));
-    TEST_CHECK(d8_nat.is_ok() && d8_nat->sample_type == AudioSampleType::U8 && d8_nat->metadata.title == "OddPad");
+    TEST_CHECK(d8_nat.is_ok() && d8_nat->sample_type == SampleFormat::U8 && d8_nat->metadata.title == "OddPad");
     TEST_CHECK(d8_f64.is_ok());
     for (usize i = 0; i < keel::as<usize>(n); ++i) {
         TEST_CHECK(near_f64(d8_f64->samples_f64()[i], ramp[i], 0.02));
@@ -368,7 +369,7 @@ void test_wav_codec() {
     TEST_CHECK(b24.is_ok());
     auto d24_nat = decode_wav(MemoryReader(*b24), AudioDecodeOptions{.native_sample_type = true});
     auto d24_f64 = decode_wav(MemoryReader(*b24));
-    TEST_CHECK(d24_nat.is_ok() && d24_nat->sample_type == AudioSampleType::I32 && d24_nat->metadata.artist == "Studio");
+    TEST_CHECK(d24_nat.is_ok() && d24_nat->sample_type == SampleFormat::I32 && d24_nat->metadata.artist == "Studio");
     for (usize i = 0; i < keel::as<usize>(n); ++i) {
         TEST_CHECK(near_f64(d24_f64->samples_f64()[i], ramp[i], 1e-6));
     }
@@ -377,7 +378,7 @@ void test_wav_codec() {
     auto b32i = encode_wav(mono_view, AudioEncodeOptions{.bits_per_sample = 32, .float_samples = false});
     TEST_CHECK(b32i.is_ok());
     auto d32i = decode_wav(MemoryReader(*b32i), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d32i.is_ok() && d32i->sample_type == AudioSampleType::I32);
+    TEST_CHECK(d32i.is_ok() && d32i->sample_type == SampleFormat::I32);
     auto b32i_re = encode_wav(d32i->as_view(), AudioEncodeOptions{.bits_per_sample = 32});
     auto d32i_re = decode_wav(MemoryReader(*b32i_re), AudioDecodeOptions{.native_sample_type = true});
     TEST_CHECK(d32i_re.is_ok() && ArrayRef<i32>(d32i_re->samples_i32()) == ArrayRef<i32>(d32i->samples_i32()));
@@ -391,7 +392,7 @@ void test_wav_codec() {
     TEST_CHECK(b32f.is_ok());
     TEST_CHECK(read_wav_header(MemoryReader(*b32f))->info.compression_method == "IEEE Float");
     auto d32f = decode_wav(MemoryReader(*b32f), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d32f.is_ok() && d32f->sample_type == AudioSampleType::F32);
+    TEST_CHECK(d32f.is_ok() && d32f->sample_type == SampleFormat::F32);
     for (usize i = 0; i < keel::as<usize>(n); ++i) {
         TEST_CHECK(near_f32(d32f->samples_f32()[i], ramp_f32[i], 1e-7f));
     }
@@ -400,7 +401,7 @@ void test_wav_codec() {
     auto b64f = encode_wav(mono_view, AudioEncodeOptions{.bits_per_sample = 64, .float_samples = true});
     TEST_CHECK(b64f.is_ok());
     auto d64f = decode_wav(MemoryReader(*b64f), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d64f.is_ok() && d64f->sample_type == AudioSampleType::F64);
+    TEST_CHECK(d64f.is_ok() && d64f->sample_type == SampleFormat::F64);
     for (usize i = 0; i < keel::as<usize>(n); ++i) {
         TEST_CHECK(d64f->samples_f64()[i] == ramp[i]);
     }
@@ -413,7 +414,7 @@ void test_wav_codec() {
         'd',  'a',  't',  'a',  4,    0,    0,    0,    0xFF, 0x7F, 0x80, 0x00,
     };
     auto d_mulaw = decode_wav(MemoryReader(mulaw_wav), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d_mulaw.is_ok() && d_mulaw->sample_type == AudioSampleType::I16 && d_mulaw->frames == 4);
+    TEST_CHECK(d_mulaw.is_ok() && d_mulaw->sample_type == SampleFormat::I16 && d_mulaw->frames == 4);
     TEST_CHECK(d_mulaw->samples_i16()[0] == 0 && d_mulaw->samples_i16()[1] == 0);
     TEST_CHECK(d_mulaw->samples_i16()[2] > 30000 && d_mulaw->samples_i16()[3] < -30000);
 
@@ -472,7 +473,7 @@ void test_flac_codec() {
         TEST_CHECK(hdr->info.metadata.comment == "Synthetic FLAC");
 
         auto dec = decode_flac(flac_r, AudioDecodeOptions{.native_sample_type = true});
-        TEST_CHECK(dec.is_ok() && dec->sample_type == AudioSampleType::I16 && dec->frames == total);
+        TEST_CHECK(dec.is_ok() && dec->sample_type == SampleFormat::I16 && dec->frames == total);
         for (u32 i = 0; i < total; ++i) {
             TEST_CHECK(dec->samples_i16()[i * 2 + 0] == left[i]);
             TEST_CHECK(dec->samples_i16()[i * 2 + 1] == right[i]);
@@ -483,7 +484,7 @@ void test_flac_codec() {
                                  AudioDecodeOptions{
                                      .start_frame = 40,
                                      .end_frame = 90,
-                                     .layout = AudioChannelLayout::Planar,
+                                     .layout = ChannelLayout::Planar,
                                  });
         TEST_CHECK(slice.is_ok() && slice->frames == 50 && slice->total_source_frames == total);
         for (u32 i = 0; i < 50; ++i) {
@@ -597,7 +598,7 @@ void test_flac_codec() {
         Array<u8> flac_lpc = bw.finish();
 
         auto dec = decode_flac(MemoryReader(flac_lpc), AudioDecodeOptions{.native_sample_type = true});
-        TEST_CHECK(dec.is_ok() && dec->sample_type == AudioSampleType::I32 && dec->frames == n);
+        TEST_CHECK(dec.is_ok() && dec->sample_type == SampleFormat::I32 && dec->frames == n);
         for (u32 i = 0; i < n; ++i) {
             TEST_CHECK(dec->samples_i32()[i * 2 + 0] == sig[i]);
             TEST_CHECK(dec->samples_i32()[i * 2 + 1] == sig[i] - 256);
@@ -731,7 +732,7 @@ void test_mp3_codec() {
     auto dec_full = decode_mp3(mp3_r);
     TEST_CHECK(dec_full.is_ok());
     TEST_CHECK(dec_full->frames == 2304 && dec_full->total_source_frames == 2304);
-    TEST_CHECK(dec_full->channels == 2 && dec_full->sample_type == AudioSampleType::F64);
+    TEST_CHECK(dec_full->channels == 2 && dec_full->sample_type == SampleFormat::F64);
     bool has_nonzero = false;
     for (usize i = 0; i < dec_full->sample_count(); ++i) {
         const f64 v = dec_full->samples_f64()[i];
@@ -746,11 +747,11 @@ void test_mp3_codec() {
                                     .start_frame = 1000,
                                     .end_frame = 1300,
                                     .native_sample_type = true,
-                                    .layout = AudioChannelLayout::Planar,
+                                    .layout = ChannelLayout::Planar,
                                 });
     TEST_CHECK(dec_slice.is_ok());
     TEST_CHECK(dec_slice->frames == 300 && dec_slice->total_source_frames == 2304);
-    TEST_CHECK(dec_slice->sample_type == AudioSampleType::I16);
+    TEST_CHECK(dec_slice->sample_type == SampleFormat::I16);
 
     // MPEG-2 Layer III Mono (22050 Hz, 64 kbps => frame_size = 72000 * 64 / 22050 = 208 bytes, 576 samples)
     Array<u8> mpeg2(208, u8{0});
@@ -777,7 +778,7 @@ void test_aiff_codec() {
         stereo[keel::as<usize>(t * 2 + 0)] = 0.7 * keel::sin(2.0 * kPi * 300.0 * keel::as<f64>(t) / fs);
         stereo[keel::as<usize>(t * 2 + 1)] = -0.4 * keel::sin(2.0 * kPi * 600.0 * keel::as<f64>(t) / fs);
     }
-    AudioView view = AudioView::from_f64(stereo, frames, 2, fs, AudioChannelLayout::Interleaved);
+    AudioView view = AudioView::from_f64(stereo, frames, 2, fs, ChannelLayout::Interleaved);
 
     for (u16 bps : {u16{8}, u16{16}, u16{24}, u16{32}}) {
         auto enc = encode_aiff(view,
@@ -808,9 +809,9 @@ void test_aiff_codec() {
 
         auto dec_nat = decode_aiff(enc_r, AudioDecodeOptions{.native_sample_type = true});
         TEST_CHECK(dec_nat.is_ok());
-        if (bps == 8) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I8);
-        if (bps == 16) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I16);
-        if (bps >= 24) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I32);
+        if (bps == 8) TEST_CHECK(dec_nat->sample_type == SampleFormat::I8);
+        if (bps == 16) TEST_CHECK(dec_nat->sample_type == SampleFormat::I16);
+        if (bps >= 24) TEST_CHECK(dec_nat->sample_type == SampleFormat::I32);
     }
 
     // Float32 & Float64 AIFC round-trip
@@ -823,12 +824,12 @@ void test_aiff_codec() {
         auto dec_f = decode_aiff(enc_fr, AudioDecodeOptions{.native_sample_type = true});
         TEST_CHECK(dec_f.is_ok());
         if (fbps == 32) {
-            TEST_CHECK(dec_f->sample_type == AudioSampleType::F32);
+            TEST_CHECK(dec_f->sample_type == SampleFormat::F32);
             for (usize i = 0; i < stereo.size(); ++i) {
                 TEST_CHECK(near_f32(dec_f->samples_f32()[i], keel::as<f32>(stereo[i]), 1e-6f));
             }
         } else {
-            TEST_CHECK(dec_f->sample_type == AudioSampleType::F64);
+            TEST_CHECK(dec_f->sample_type == SampleFormat::F64);
             for (usize i = 0; i < stereo.size(); ++i) {
                 TEST_CHECK(dec_f->samples_f64()[i] == stereo[i]);
             }
@@ -845,7 +846,7 @@ void test_aiff_codec() {
         0x00, 0x7F,
     };
     auto d_ulaw = decode_aiff(MemoryReader(aifc_ulaw), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d_ulaw.is_ok() && d_ulaw->sample_type == AudioSampleType::I16 && d_ulaw->frames == 4);
+    TEST_CHECK(d_ulaw.is_ok() && d_ulaw->sample_type == SampleFormat::I16 && d_ulaw->frames == 4);
     TEST_CHECK(d_ulaw->samples_i16()[0] == 0 && d_ulaw->samples_i16()[1] > 30000 &&
                d_ulaw->samples_i16()[2] < -30000);
 
@@ -856,7 +857,7 @@ void test_aiff_codec() {
     aifc_alaw[60] = 0xAAu; // A-law loud positive (> +30000)
     aifc_alaw[61] = 0x2Au; // A-law loud negative (< -30000)
     auto d_alaw = decode_aiff(MemoryReader(aifc_alaw), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d_alaw.is_ok() && d_alaw->sample_type == AudioSampleType::I16);
+    TEST_CHECK(d_alaw.is_ok() && d_alaw->sample_type == SampleFormat::I16);
     TEST_CHECK(d_alaw->samples_i16()[0] == 8 && d_alaw->samples_i16()[1] == -8);
     TEST_CHECK(d_alaw->samples_i16()[2] > 30000 && d_alaw->samples_i16()[3] < -30000);
 }
@@ -872,7 +873,7 @@ void test_au_codec() {
         samples[keel::as<usize>(0 * frames + t)] = 0.6 * keel::sin(2.0 * kPi * 500.0 * keel::as<f64>(t) / fs);
         samples[keel::as<usize>(1 * frames + t)] = -0.3 * keel::cos(2.0 * kPi * 900.0 * keel::as<f64>(t) / fs);
     }
-    AudioView view_planar = AudioView::from_f64(samples, frames, 2, fs, AudioChannelLayout::Planar);
+    AudioView view_planar = AudioView::from_f64(samples, frames, 2, fs, ChannelLayout::Planar);
 
     for (u16 bps : {u16{8}, u16{16}, u16{24}, u16{32}}) {
         auto enc = encode_au(view_planar, AudioEncodeOptions{.bits_per_sample = bps, .comment = "Sun NeXT Audio"});
@@ -884,7 +885,7 @@ void test_au_codec() {
         TEST_CHECK(hdr->info.channels == 2 && hdr->info.sample_rate == fs && hdr->info.bits_per_sample == bps);
         TEST_CHECK(hdr->info.total_frames == frames && hdr->info.metadata.comment == "Sun NeXT Audio");
 
-        auto dec = decode_au(enc_r, AudioDecodeOptions{.layout = AudioChannelLayout::Planar});
+        auto dec = decode_au(enc_r, AudioDecodeOptions{.layout = ChannelLayout::Planar});
         TEST_CHECK(dec.is_ok() && dec->frames == frames);
         const f64 tol = (bps == 8) ? 0.02 : 1e-4;
         for (usize i = 0; i < samples.size(); ++i) {
@@ -893,9 +894,9 @@ void test_au_codec() {
 
         auto dec_nat = decode_au(enc_r, AudioDecodeOptions{.native_sample_type = true});
         TEST_CHECK(dec_nat.is_ok());
-        if (bps == 8) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I8);
-        if (bps == 16) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I16);
-        if (bps >= 24) TEST_CHECK(dec_nat->sample_type == AudioSampleType::I32);
+        if (bps == 8) TEST_CHECK(dec_nat->sample_type == SampleFormat::I8);
+        if (bps == 16) TEST_CHECK(dec_nat->sample_type == SampleFormat::I16);
+        if (bps >= 24) TEST_CHECK(dec_nat->sample_type == SampleFormat::I32);
     }
 
     // Float32 & Float64 AU round-trip
@@ -905,16 +906,16 @@ void test_au_codec() {
         auto dec_f = decode_au(MemoryReader(*enc_f),
                                AudioDecodeOptions{
                                    .native_sample_type = true,
-                                   .layout = AudioChannelLayout::Planar,
+                                   .layout = ChannelLayout::Planar,
                                });
         TEST_CHECK(dec_f.is_ok());
         if (fbps == 32) {
-            TEST_CHECK(dec_f->sample_type == AudioSampleType::F32);
+            TEST_CHECK(dec_f->sample_type == SampleFormat::F32);
             for (usize i = 0; i < samples.size(); ++i) {
                 TEST_CHECK(near_f32(dec_f->samples_f32()[i], keel::as<f32>(samples[i]), 1e-6f));
             }
         } else {
-            TEST_CHECK(dec_f->sample_type == AudioSampleType::F64);
+            TEST_CHECK(dec_f->sample_type == SampleFormat::F64);
             for (usize i = 0; i < samples.size(); ++i) {
                 TEST_CHECK(dec_f->samples_f64()[i] == samples[i]);
             }
@@ -927,7 +928,7 @@ void test_au_codec() {
         0,    1,    0,    0,    0x1F, 0x40, 0,    0,    0,    1,    0xFF, 0x80, 0x00, 0x7F,
     };
     auto d_mu = decode_au(MemoryReader(au_mulaw), AudioDecodeOptions{.native_sample_type = true});
-    TEST_CHECK(d_mu.is_ok() && d_mu->sample_type == AudioSampleType::I16 && d_mu->frames == 4);
+    TEST_CHECK(d_mu.is_ok() && d_mu->sample_type == SampleFormat::I16 && d_mu->frames == 4);
     TEST_CHECK(d_mu->samples_i16()[0] == 0 && d_mu->samples_i16()[1] > 30000 && d_mu->samples_i16()[2] < -30000);
 
     Array<u8> au_alaw = Array<u8>::from(au_mulaw);
@@ -1135,9 +1136,9 @@ void test_file_io_and_robustness() {
             surround[ch * 100 + t] = 0.1 * keel::as<f64>(ch + 1);
         }
     }
-    AudioView sur_view = AudioView::from_f64(surround, 100, 6, 192000.0, AudioChannelLayout::Planar);
+    AudioView sur_view = AudioView::from_f64(surround, 100, 6, 192000.0, ChannelLayout::Planar);
     auto sur_wav = encode_wav(sur_view, AudioEncodeOptions{.bits_per_sample = 24});
-    auto sur_dec = decode_wav(MemoryReader(*sur_wav), AudioDecodeOptions{.layout = AudioChannelLayout::Planar});
+    auto sur_dec = decode_wav(MemoryReader(*sur_wav), AudioDecodeOptions{.layout = ChannelLayout::Planar});
     TEST_CHECK(sur_dec.is_ok() && sur_dec->channels == 6 && sur_dec->sample_rate == 192000.0);
     for (usize i = 0; i < surround.size(); ++i) {
         TEST_CHECK(near_f64(sur_dec->samples_f64()[i], surround[i], 1e-5));
@@ -1191,14 +1192,15 @@ void test_file_io_and_robustness() {
 // CLI Mode Helpers for Reference & Adversarial Differential Testing
 // ============================================================================
 
-const char* sample_type_str(AudioSampleType st) noexcept {
+const char* sample_type_str(SampleFormat st) noexcept {
     switch (st) {
-        case AudioSampleType::U8: return "u8";
-        case AudioSampleType::I8: return "i8";
-        case AudioSampleType::I16: return "i16";
-        case AudioSampleType::I32: return "i32";
-        case AudioSampleType::F32: return "f32";
-        case AudioSampleType::F64: return "f64";
+        case SampleFormat::U8: return "u8";
+        case SampleFormat::I8: return "i8";
+        case SampleFormat::I16: return "i16";
+        case SampleFormat::I24: return "i24";
+        case SampleFormat::I32: return "i32";
+        case SampleFormat::F32: return "f32";
+        case SampleFormat::F64: return "f64";
     }
     return "unknown";
 }
@@ -1215,13 +1217,14 @@ bool parse_u64_arg(StringRef s, u64& out) noexcept {
     return true;
 }
 
-bool parse_stype_arg(StringRef s, AudioSampleType& out) noexcept {
-    if (s == "u8") { out = AudioSampleType::U8; return true; }
-    if (s == "i8") { out = AudioSampleType::I8; return true; }
-    if (s == "i16") { out = AudioSampleType::I16; return true; }
-    if (s == "i32") { out = AudioSampleType::I32; return true; }
-    if (s == "f32") { out = AudioSampleType::F32; return true; }
-    if (s == "f64") { out = AudioSampleType::F64; return true; }
+bool parse_stype_arg(StringRef s, SampleFormat& out) noexcept {
+    if (s == "u8") { out = SampleFormat::U8; return true; }
+    if (s == "i8") { out = SampleFormat::I8; return true; }
+    if (s == "i16") { out = SampleFormat::I16; return true; }
+    if (s == "i24") { out = SampleFormat::I24; return true; }
+    if (s == "i32") { out = SampleFormat::I32; return true; }
+    if (s == "f32") { out = SampleFormat::F32; return true; }
+    if (s == "f64") { out = SampleFormat::F64; return true; }
     return false;
 }
 
@@ -1255,7 +1258,7 @@ i32 cli_decode(StringRef in_path, StringRef out_raw_path, bool native, u64 start
     return 0;
 }
 
-i32 cli_encode(StringRef fmt_str, u64 sr, u64 ch, u64 frames, AudioSampleType st, u64 bps, bool flt,
+i32 cli_encode(StringRef fmt_str, u64 sr, u64 ch, u64 frames, SampleFormat st, u64 bps, bool flt,
                StringRef in_raw, StringRef out_path, StringRef title, StringRef artist, StringRef comment) {
     auto raw_res = fs_read_file(in_raw);
     if (!raw_res) {
@@ -1273,7 +1276,7 @@ i32 cli_encode(StringRef fmt_str, u64 sr, u64 ch, u64 frames, AudioSampleType st
         .channels = keel::as<u16>(ch),
         .frames = frames,
         .sample_type = st,
-        .layout = AudioChannelLayout::Interleaved,
+        .layout = ChannelLayout::Interleaved,
         .data = *raw_res,
     };
     AudioEncodeOptions opts;
@@ -1414,7 +1417,7 @@ void test_streaming_and_headers() {
             sig[keel::as<usize>(1ULL * N + t)] = -0.25 * keel::cos(2.0 * kPi * 500.0 * keel::as<f64>(t) / 48000.0);
             sig[keel::as<usize>(2ULL * N + t)] = 0.125;
         }
-        auto wav = encode_wav(AudioView::from_f64(sig, N, 3, 48000.0, AudioChannelLayout::Planar),
+        auto wav = encode_wav(AudioView::from_f64(sig, N, 3, 48000.0, ChannelLayout::Planar),
                               AudioEncodeOptions{.bits_per_sample = 16, .title = "TriMic", .artist = "Array"});
         TEST_CHECK(wav.is_ok() && wav->size() > 600000u);
 
@@ -1436,7 +1439,7 @@ void test_streaming_and_headers() {
             .start_frame = 50000ULL,
             .end_frame = 50200ULL,
             .read_metadata = false,
-            .layout = AudioChannelLayout::Planar,
+            .layout = ChannelLayout::Planar,
         };
         auto dec_stream = decode_wav(cr, *hdr_fast, slice_opts);
         TEST_CHECK(dec_stream.is_ok() && dec_stream->frames == 200ULL && dec_stream->channels == 3u);
@@ -1448,8 +1451,8 @@ void test_streaming_and_headers() {
 
         // Zero-copy decode_wav_into directly into caller Array<f64>
         Array<f64> direct_out;
-        auto alloc_fn = [&](u64 frames, u16 ch, AudioSampleType st) -> Result<MutArrayRef<u8>> {
-            TEST_CHECK(frames == 200ULL && ch == 3u && st == AudioSampleType::F64);
+        auto alloc_fn = [&](u64 frames, u16 ch, SampleFormat st) -> Result<MutArrayRef<u8>> {
+            TEST_CHECK(frames == 200ULL && ch == 3u && st == SampleFormat::F64);
             direct_out.resize(keel::as<usize>(frames * ch));
             return MutArrayRef<u8>(reinterpret_cast<u8*>(direct_out.data()), direct_out.size() * sizeof(f64));
         };
@@ -1519,7 +1522,7 @@ void test_streaming_and_headers() {
         for (u64 t = 0; t < N; ++t) {
             sig[keel::as<usize>(t * 2ULL + 0ULL)] = 0.5 * keel::sin(2.0 * kPi * 440.0 * keel::as<f64>(t) / 48000.0);
         }
-        const AudioView v = AudioView::from_f64(sig, N, 2, 48000.0, AudioChannelLayout::Interleaved);
+        const AudioView v = AudioView::from_f64(sig, N, 2, 48000.0, ChannelLayout::Interleaved);
 
         auto aiff = encode_aiff(v, AudioEncodeOptions{.bits_per_sample = 16, .title = "StreamAiff"});
         TEST_CHECK(aiff.is_ok() && aiff->size() > 120000u);
@@ -1688,6 +1691,34 @@ void test_streaming_and_headers() {
         auto mn_mem = decode_midi(MemoryReader(*mid));
         TEST_CHECK(mn_str.is_ok() && mn_mem.is_ok() && mn_str->size() == mn_mem->size());
     }
+
+    // (G) Direct ByteRef overloads & SampleFormat::I24 round-trip
+    {
+        TEST_CHECK(sample_format_bytes(SampleFormat::I24) == 3u);
+        TEST_CHECK(sample_format_name(SampleFormat::I24) == "i24");
+
+        // Packed 24-bit LE stereo frame: +4194304 (+0.5) and -4194304 (-0.5)
+        const StaticArray<u8, 6> packed_i24 = {0x00u, 0x00u, 0x40u, 0x00u, 0x00u, 0xC0u};
+        const AudioView v_i24 = AudioView::from_i24(packed_i24, 1ULL, 2u, 48000.0);
+        auto wav24 = encode_wav(v_i24, AudioEncodeOptions{.bits_per_sample = 24u});
+        TEST_CHECK(wav24.is_ok());
+        TEST_CHECK(is_wav(*wav24));
+        TEST_CHECK(sniff_audio_format(*wav24) == AudioFormat::Wav);
+        auto hdr24 = read_audio_header(*wav24);
+        TEST_CHECK(hdr24.is_ok() && hdr24->info.bits_per_sample == 24u);
+        auto dec24 = decode_audio(*wav24);
+        TEST_CHECK(dec24.is_ok() && dec24->frames == 1ULL && dec24->channels == 2u);
+        TEST_CHECK(near_f64(dec24->samples_f64()[0], 0.5, 1e-6));
+        TEST_CHECK(near_f64(dec24->samples_f64()[1], -0.5, 1e-6));
+
+        const MidiNote mnote{.track = 0u, .channel = 0u, .note_number = 60u, .velocity = 100u,
+                             .start_time_sec = 0.0, .end_time_sec = 0.5};
+        auto mid_bytes = encode_midi(ArrayRef<MidiNote>(&mnote, 1u));
+        TEST_CHECK(mid_bytes.is_ok() && is_midi(*mid_bytes));
+        TEST_CHECK(read_midi_header(*mid_bytes).is_ok());
+        auto mid_dec = decode_midi(*mid_bytes);
+        TEST_CHECK(mid_dec.is_ok() && mid_dec->size() == 1u);
+    }
 }
 
 i32 cli_encode_midi(StringRef out_path) {
@@ -1750,7 +1781,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 11 && StringRef(argv[1]) == "--encode") {
         u64 sr = 0, ch = 0, frames = 0, bps = 16;
-        AudioSampleType st = AudioSampleType::F64;
+        SampleFormat st = SampleFormat::F64;
         if (!parse_u64_arg(StringRef(argv[3]), sr) || !parse_u64_arg(StringRef(argv[4]), ch) ||
             !parse_u64_arg(StringRef(argv[5]), frames) || !parse_stype_arg(StringRef(argv[6]), st) ||
             !parse_u64_arg(StringRef(argv[7]), bps)) {

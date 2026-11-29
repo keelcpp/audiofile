@@ -2,6 +2,7 @@
 
 #include "keel/arena.h"
 #include "keel/fs.h"
+#include "keel/static_array.h"
 
 namespace keel::audiofile {
 
@@ -51,10 +52,10 @@ AudioBuffer AudioBuffer::clone(Allocator* alloc) const {
 }
 
 AudioFormat sniff_audio_format(const ByteReader& reader) noexcept {
-    u8 prefix[16]{};
-    auto r = reader.read_at(0ULL, MutArrayRef<u8>(prefix, sizeof(prefix)));
+    StaticArray<u8, 16> prefix{};
+    auto r = reader.read_at(0ULL, prefix);
     if (r.is_err() || r.value() < 4u) return AudioFormat::Unknown;
-    const MemoryReader mr(prefix, r.value());
+    const MemoryReader mr(ByteRef(prefix.data(), r.value()));
     if (is_wav(mr)) return AudioFormat::Wav;
     if (is_flac(mr)) return AudioFormat::Flac;
     if (is_aiff(mr)) return AudioFormat::Aiff;
@@ -117,7 +118,7 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
             KEEL_TRY_ASSIGN(Mp3Header h, read_mp3_header(reader, opts));
             AudioHeader out;
             out.info = keel::move(h.info);
-            out.native_sample_type = AudioSampleType::I16;
+            out.native_sample_type = SampleFormat::I16;
             out.data_offset = h.first_frame_offset;
             out.data_size = (h.audio_end > h.first_frame_offset) ? (h.audio_end - h.first_frame_offset) : 0ULL;
             out.frame_stride = 0u;

@@ -158,24 +158,24 @@ void parse_list_info(const ByteReader& reader, const RiffChunk& list_chunk, Audi
     return false;
 }
 
-[[nodiscard]] AudioSampleType wav_native_sample_type(u16 format_tag, u16 bps) noexcept {
+[[nodiscard]] SampleFormat wav_native_sample_type(u16 format_tag, u16 bps) noexcept {
     if (format_tag == 3u) {
-        return (bps == 64u) ? AudioSampleType::F64 : AudioSampleType::F32;
+        return (bps == 64u) ? SampleFormat::F64 : SampleFormat::F32;
     }
     if (format_tag == 6u || format_tag == 7u) {
-        return AudioSampleType::I16;
+        return SampleFormat::I16;
     }
-    if (bps == 8u) return AudioSampleType::U8;
-    if (bps == 16u) return AudioSampleType::I16;
-    return AudioSampleType::I32;
+    if (bps == 8u) return SampleFormat::U8;
+    if (bps == 16u) return SampleFormat::I16;
+    return SampleFormat::I32;
 }
 
 template <typename SampleDecodeFn>
 inline void decode_chunk_f64(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                             usize frame_stride, usize bytes_per_sample, AudioChannelLayout layout, f64* dst,
+                             usize frame_stride, usize bytes_per_sample, ChannelLayout layout, f64* dst,
                              SampleDecodeFn&& decode_sample) noexcept {
     const usize n = as<usize>(chunk_frames);
-    if (layout == AudioChannelLayout::Planar) {
+    if (layout == ChannelLayout::Planar) {
         const usize stride_out = as<usize>(total_frames);
         const usize base_off = as<usize>(out_off);
         if (num_channels == 1u) {
@@ -240,10 +240,10 @@ inline void decode_chunk_f64(const u8* raw, u64 chunk_frames, u64 out_off, u64 t
 
 template <typename OutT, typename SampleDecodeFn>
 inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                               usize frame_stride, usize bytes_per_sample, AudioChannelLayout layout, OutT* dst,
+                               usize frame_stride, usize bytes_per_sample, ChannelLayout layout, OutT* dst,
                                SampleDecodeFn&& decode_sample) noexcept {
     const usize n = as<usize>(chunk_frames);
-    if (layout == AudioChannelLayout::Planar) {
+    if (layout == ChannelLayout::Planar) {
         const usize stride_out = as<usize>(total_frames);
         const usize base_off = as<usize>(out_off);
         const u8* p = raw;
@@ -398,8 +398,8 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
     const u64 available_frames = hdr.data_size / as<u64>(frame_stride);
     KEEL_TRY_ASSIGN(const audio_detail::FrameWindow win, audio_detail::compute_frame_window(available_frames, opts));
 
-    const AudioSampleType out_type =
-        opts.native_sample_type ? wav_detail::wav_native_sample_type(hdr.format_tag, bps) : AudioSampleType::F64;
+    const SampleFormat out_type =
+        opts.native_sample_type ? wav_detail::wav_native_sample_type(hdr.format_tag, bps) : SampleFormat::F64;
 
     Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
 
@@ -433,7 +433,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
 
     const u64 start_byte = hdr.data_offset + win.start * as<u64>(frame_stride);
     const u64 nframes = win.count;
-    const AudioChannelLayout layout = opts.layout;
+    const ChannelLayout layout = opts.layout;
     const u16 format_tag = hdr.format_tag;
 
     ArenaTemp scratch = get_scratch(dst_alloc);
@@ -520,7 +520,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
                                                  });
                 });
         }
-    } else if (out_type == AudioSampleType::F32) {
+    } else if (out_type == SampleFormat::F32) {
         f32* dst = reinterpret_cast<f32*>(out_bytes.data());
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
@@ -528,7 +528,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
                 wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
                                                [](const u8* s) noexcept { return audio_detail::read_f32_le(s); });
             });
-    } else if (out_type == AudioSampleType::F64) {
+    } else if (out_type == SampleFormat::F64) {
         f64* dst = reinterpret_cast<f64*>(out_bytes.data());
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
@@ -536,7 +536,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
                 wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 8u, layout, dst,
                                                [](const u8* s) noexcept { return audio_detail::read_f64_le(s); });
             });
-    } else if (out_type == AudioSampleType::U8) {
+    } else if (out_type == SampleFormat::U8) {
         u8* dst = out_bytes.data();
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
@@ -544,7 +544,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
                 wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                [](const u8* s) noexcept { return *s; });
             });
-    } else if (out_type == AudioSampleType::I16) {
+    } else if (out_type == SampleFormat::I16) {
         i16* dst = reinterpret_cast<i16*>(out_bytes.data());
         if (format_tag == 6u) {
             stream_ec = audio_detail::stream_raw_frames(

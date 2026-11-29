@@ -50,9 +50,20 @@ struct MidiEncodeOptions {
 [[nodiscard]] Result<Array<MidiNote>> decode_midi(const ByteReader& reader, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {});
 
+[[nodiscard]] inline bool is_midi(ByteRef bytes) noexcept { return is_midi(MemoryReader(bytes)); }
+[[nodiscard]] inline Result<MidiHeader> read_midi_header(ByteRef bytes) noexcept {
+    return read_midi_header(MemoryReader(bytes));
+}
+[[nodiscard]] inline Result<MidiInfo> read_midi_info(ByteRef bytes, Allocator* alloc = nullptr) {
+    return read_midi_info(MemoryReader(bytes), alloc);
+}
+[[nodiscard]] inline Result<Array<MidiNote>> decode_midi(ByteRef bytes, Allocator* alloc = nullptr) {
+    return decode_midi(MemoryReader(bytes), alloc);
+}
+
 [[nodiscard]] Result<MidiHeader> read_midi_header_file(StringRef path) noexcept;
 [[nodiscard]] Result<MidiInfo> read_midi_info_file(StringRef path, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<MidiNote>> read_midi(StringRef path, Allocator* alloc = nullptr);
-Error write_midi(StringRef path, ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {});
+[[nodiscard]] Error write_midi(StringRef path, ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {});
 
 } // namespace keel::audiofile

@@ -2132,7 +2132,7 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
         return ErrorCode::OutOfRange;
     }
 
-    const AudioSampleType out_type = opts.native_sample_type ? AudioSampleType::I16 : AudioSampleType::F64;
+    const SampleFormat out_type = opts.native_sample_type ? SampleFormat::I16 : SampleFormat::F64;
 
     AudioDecodeInfo out_info;
     out_info.sample_rate = hdr.info.sample_rate;
@@ -2156,7 +2156,7 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
     const usize nf = as<usize>(out_frames);
     if (!opts.native_sample_type) {
         f64* dst = reinterpret_cast<f64*>(out_bytes.data());
-        if (opts.layout == AudioChannelLayout::Planar) {
+        if (opts.layout == ChannelLayout::Planar) {
             for (u16 ch = 0; ch < num_channels; ++ch) {
                 const f32* src = channel_pcm[ch].data();
                 f64* d = dst + as<usize>(ch) * nf;

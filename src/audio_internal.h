@@ -230,10 +230,10 @@ struct FrameWindow {
     return FrameWindow{s0, count};
 }
 
-[[nodiscard]] inline Result<Array<u8>> alloc_sample_buffer(u64 frames, u16 channels, AudioSampleType sample_type,
+[[nodiscard]] inline Result<Array<u8>> alloc_sample_buffer(u64 frames, u16 channels, SampleFormat sample_type,
                                                            Allocator* alloc) {
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    const usize elem_size = audio_sample_size(sample_type);
+    const usize elem_size = sample_format_bytes(sample_type);
     if (elem_size == 0) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -252,7 +252,8 @@ struct FrameWindow {
     const usize total_bytes = sample_count * elem_size;
 
     Array<u8> out(total_bytes, u8{0}, dst_alloc);
-    if (elem_size > 1 && (reinterpret_cast<usize>(out.data()) & (elem_size - 1)) != 0u) {
+    if (elem_size > 1 && (elem_size & (elem_size - 1u)) == 0u &&
+        (reinterpret_cast<usize>(out.data()) & (elem_size - 1u)) != 0u) {
         // Align bump allocators (such as Arena at an unaligned offset) before allocating typed sample storage
         out = Array<u8>(dst_alloc);
         void* pad = dst_alloc->alloc_bytes(elem_size, elem_size);
@@ -263,8 +264,8 @@ struct FrameWindow {
 }
 
 [[nodiscard]] constexpr usize sample_index(u64 frame, u16 ch, u64 total_frames, u16 total_channels,
-                                           AudioChannelLayout layout) noexcept {
-    if (layout == AudioChannelLayout::Planar) {
+                                           ChannelLayout layout) noexcept {
+    if (layout == ChannelLayout::Planar) {
         return as<usize>(ch) * as<usize>(total_frames) + as<usize>(frame);
     }
     return as<usize>(frame) * as<usize>(total_channels) + as<usize>(ch);
@@ -277,7 +278,7 @@ struct FrameWindow {
     if (!keel::is_finite(view.sample_rate) || !(view.sample_rate > 0.0)) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    const usize elem_size = audio_sample_size(view.sample_type);
+    const usize elem_size = sample_format_bytes(view.sample_type);
     if (elem_size == 0) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -306,35 +307,39 @@ struct FrameWindow {
         return ErrorCode::InvalidArgument;
     }
     out_bps = bps;
-    out_float = (bps == 64) || opts.float_samples || (bps == 32 && view.sample_type == AudioSampleType::F32);
+    out_float = (bps == 64) || opts.float_samples || (bps == 32 && view.sample_type == SampleFormat::F32);
     return ErrorCode::Ok;
 }
 
 [[nodiscard]] inline f64 view_sample_f64(const AudioView& view, usize idx) noexcept {
     const u8* base = view.data.data();
     switch (view.sample_type) {
-        case AudioSampleType::U8:
+        case SampleFormat::U8:
             return (as<f64>(base[idx]) - 128.0) / 128.0;
-        case AudioSampleType::I8: {
+        case SampleFormat::I8: {
             const i8 v = as<i8>(base[idx]);
             return as<f64>(v) / 128.0;
         }
-        case AudioSampleType::I16: {
+        case SampleFormat::I16: {
             i16 v = 0;
             mem_copy(&v, base + idx * sizeof(i16), sizeof(i16));
             return as<f64>(v) / 32768.0;
         }
-        case AudioSampleType::I32: {
+        case SampleFormat::I24: {
+            const i32 v = read_i24_le(base + idx * 3u);
+            return as<f64>(v) / 8388608.0;
+        }
+        case SampleFormat::I32: {
             i32 v = 0;
             mem_copy(&v, base + idx * sizeof(i32), sizeof(i32));
             return as<f64>(v) / 2147483648.0;
         }
-        case AudioSampleType::F32: {
+        case SampleFormat::F32: {
             f32 v = 0.0f;
             mem_copy(&v, base + idx * sizeof(f32), sizeof(f32));
             return as<f64>(v);
         }
-        case AudioSampleType::F64: {
+        case SampleFormat::F64: {
             f64 v = 0.0;
             mem_copy(&v, base + idx * sizeof(f64), sizeof(f64));
             return v;
@@ -344,7 +349,7 @@ struct FrameWindow {
 }
 
 [[nodiscard]] inline f32 view_sample_f32(const AudioView& view, usize idx) noexcept {
-    if (view.sample_type == AudioSampleType::F32) {
+    if (view.sample_type == SampleFormat::F32) {
         f32 v = 0.0f;
         mem_copy(&v, view.data.data() + idx * sizeof(f32), sizeof(f32));
         return v;
@@ -360,10 +365,10 @@ struct FrameWindow {
 }
 
 [[nodiscard]] inline u8 view_sample_u8_pcm(const AudioView& view, usize idx) noexcept {
-    if (view.sample_type == AudioSampleType::U8) {
+    if (view.sample_type == SampleFormat::U8) {
         return view.data[idx];
     }
-    if (view.sample_type == AudioSampleType::I8) {
+    if (view.sample_type == SampleFormat::I8) {
         const i8 v = as<i8>(view.data[idx]);
         return as<u8>(as<i32>(v) + 128);
     }
@@ -372,10 +377,10 @@ struct FrameWindow {
 }
 
 [[nodiscard]] inline i8 view_sample_i8_pcm(const AudioView& view, usize idx) noexcept {
-    if (view.sample_type == AudioSampleType::I8) {
+    if (view.sample_type == SampleFormat::I8) {
         return as<i8>(view.data[idx]);
     }
-    if (view.sample_type == AudioSampleType::U8) {
+    if (view.sample_type == SampleFormat::U8) {
         return as<i8>(as<i32>(view.data[idx]) - 128);
     }
     const f64 s = clamp_unit(view_sample_f64(view, idx));
@@ -383,7 +388,7 @@ struct FrameWindow {
 }
 
 [[nodiscard]] inline i16 view_sample_i16_pcm(const AudioView& view, usize idx) noexcept {
-    if (view.sample_type == AudioSampleType::I16) {
+    if (view.sample_type == SampleFormat::I16) {
         i16 v = 0;
         mem_copy(&v, view.data.data() + idx * sizeof(i16), sizeof(i16));
         return v;
@@ -393,12 +398,15 @@ struct FrameWindow {
 }
 
 [[nodiscard]] inline i32 view_sample_i24_pcm(const AudioView& view, usize idx) noexcept {
+    if (view.sample_type == SampleFormat::I24) {
+        return read_i24_le(view.data.data() + idx * 3u);
+    }
     const f64 s = clamp_unit(view_sample_f64(view, idx));
     return as<i32>(keel::round_i64(s * 8388607.0));
 }
 
 [[nodiscard]] inline i32 view_sample_i32_pcm(const AudioView& view, usize idx) noexcept {
-    if (view.sample_type == AudioSampleType::I32) {
+    if (view.sample_type == SampleFormat::I32) {
         i32 v = 0;
         mem_copy(&v, view.data.data() + idx * sizeof(i32), sizeof(i32));
         return v;
@@ -415,11 +423,11 @@ inline constexpr usize kStreamDecodeChunkBytes = 1024u * 1024u; // 1 MiB scratch
 
 [[nodiscard]] inline Result<MutArrayRef<u8>> request_output_buffer(AudioOutputAllocFn alloc_out,
                                                                    u64 frames, u16 channels,
-                                                                   AudioSampleType sample_type) {
+                                                                   SampleFormat sample_type) {
     if (alloc_out.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    const usize elem_size = audio_sample_size(sample_type);
+    const usize elem_size = sample_format_bytes(sample_type);
     if (elem_size == 0 || channels == 0) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -443,7 +451,7 @@ template <typename DecodeIntoFn>
 [[nodiscard]] inline Result<AudioBuffer> decode_to_buffer(const AudioDecodeOptions& opts, DecodeIntoFn&& fn) {
     Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
     Array<u8> storage(dst_alloc);
-    auto alloc_cb = [&](u64 frames, u16 channels, AudioSampleType sample_type) -> Result<MutArrayRef<u8>> {
+    auto alloc_cb = [&](u64 frames, u16 channels, SampleFormat sample_type) -> Result<MutArrayRef<u8>> {
         KEEL_TRY_ASSIGN(storage, alloc_sample_buffer(frames, channels, sample_type, dst_alloc));
         return storage.as_mut_ref();
     };

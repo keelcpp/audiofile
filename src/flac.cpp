@@ -292,10 +292,10 @@ private:
     return ErrorCode::Ok;
 }
 
-[[nodiscard]] AudioSampleType flac_native_sample_type(u32 bps) noexcept {
-    if (bps <= 8u) return AudioSampleType::I8;
-    if (bps <= 16u) return AudioSampleType::I16;
-    return AudioSampleType::I32;
+[[nodiscard]] SampleFormat flac_native_sample_type(u32 bps) noexcept {
+    if (bps <= 8u) return SampleFormat::I8;
+    if (bps <= 16u) return SampleFormat::I16;
+    return SampleFormat::I32;
 }
 
 void parse_vorbis_comment_bytes(const u8* d, usize len, AudioMetadata& meta, Allocator* alloc) {
@@ -822,8 +822,8 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
         return ErrorCode::OutOfRange;
     }
 
-    const AudioSampleType out_type =
-        opts.native_sample_type ? flac_detail::flac_native_sample_type(bits_per_sample) : AudioSampleType::F64;
+    const SampleFormat out_type =
+        opts.native_sample_type ? flac_detail::flac_native_sample_type(bits_per_sample) : SampleFormat::F64;
 
     AudioDecodeInfo dec;
     dec.sample_rate = hdr.info.sample_rate;
@@ -848,7 +848,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
     if (!opts.native_sample_type) {
         const f64 scale = 1.0 / as<f64>(u64{1} << (bits_per_sample - 1u));
         f64* dst = reinterpret_cast<f64*>(out_bytes.data());
-        if (opts.layout == AudioChannelLayout::Planar) {
+        if (opts.layout == ChannelLayout::Planar) {
             for (u16 ch = 0; ch < num_channels; ++ch) {
                 const i32* src = channel_buffers[ch].data();
                 f64* d = dst + as<usize>(ch) * nf;
@@ -863,7 +863,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
                 }
             }
         }
-    } else if (out_type == AudioSampleType::I8) {
+    } else if (out_type == SampleFormat::I8) {
         i8* dst = reinterpret_cast<i8*>(out_bytes.data());
         for (u16 ch = 0; ch < num_channels; ++ch) {
             const i32* src = channel_buffers[ch].data();
@@ -872,7 +872,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
                     as<i8>(src[as<usize>(t)]);
             }
         }
-    } else if (out_type == AudioSampleType::I16) {
+    } else if (out_type == SampleFormat::I16) {
         i16* dst = reinterpret_cast<i16*>(out_bytes.data());
         for (u16 ch = 0; ch < num_channels; ++ch) {
             const i32* src = channel_buffers[ch].data();
