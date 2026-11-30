@@ -204,7 +204,7 @@ template <typename ByteBuf> inline void write_f64_be(ByteBuf& buf, f64 d) {
 
 [[nodiscard]] inline String format_label_u32(StringRef prefix, u32 val, Allocator* alloc) {
     char num_buf[16];
-    const usize num_len = format_u64(num_buf, sizeof(num_buf), val);
+    const usize num_len = format_u64(val, num_buf, sizeof(num_buf));
     String res = String::with_capacity(prefix.size() + num_len, alloc);
     res.append(prefix);
     res.append(StringRef(num_buf, num_len));

@@ -148,6 +148,9 @@ struct WavHeader {
     SampleFormat native_sample_type = SampleFormat::F64;
     bool is_rf64 = false;
     bool has_data = false;
+
+    WavHeader() noexcept = default;
+    explicit WavHeader(Allocator* alloc) noexcept : info(alloc) {}
 };
 
 struct AiffHeader {
@@ -160,6 +163,9 @@ struct AiffHeader {
     SampleFormat native_sample_type = SampleFormat::F64;
     bool is_aifc = false;
     bool has_ssnd = false;
+
+    AiffHeader() noexcept = default;
+    explicit AiffHeader(Allocator* alloc) noexcept : info(alloc) {}
 };
 
 struct AuHeader {
@@ -171,6 +177,9 @@ struct AuHeader {
     u64 data_size = 0;
     SampleFormat native_sample_type = SampleFormat::F64;
     bool encoding_supported = false;
+
+    AuHeader() noexcept = default;
+    explicit AuHeader(Allocator* alloc) noexcept : info(alloc) {}
 };
 
 struct FlacSeekPoint {
@@ -210,6 +219,9 @@ struct Mp3Header {
     u32 vbr_total_bytes = 0;
     u16 enc_delay = 0;
     u16 enc_padding = 0;
+
+    Mp3Header() noexcept = default;
+    explicit Mp3Header(Allocator* alloc) noexcept : info(alloc) {}
 };
 
 struct AudioHeader {
@@ -219,6 +231,9 @@ struct AudioHeader {
     u64 data_size = 0;
     u32 frame_stride = 0;
     bool is_seekable = false;
+
+    AudioHeader() noexcept = default;
+    explicit AudioHeader(Allocator* alloc) noexcept : info(alloc) {}
 };
 
 struct AudioDecodeOptions {
