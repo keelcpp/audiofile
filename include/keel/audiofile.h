@@ -109,6 +109,11 @@ struct AudioMetadata {
     String artist;
     String comment;
 
+    AudioMetadata() noexcept = default;
+    explicit AudioMetadata(Allocator* alloc) noexcept : title(alloc), artist(alloc), comment(alloc) {}
+    AudioMetadata(String t, String a, String c) noexcept
+        : title(keel::move(t)), artist(keel::move(a)), comment(keel::move(c)) {}
+
     [[nodiscard]] AudioMetadata clone(Allocator* alloc = nullptr) const;
 };
 
@@ -123,12 +128,14 @@ struct AudioInfo {
     u32 bit_rate_kbps = 0;
     AudioMetadata metadata;
 
+    AudioInfo() noexcept = default;
+    explicit AudioInfo(Allocator* alloc) noexcept : compression_method(alloc), metadata(alloc) {}
+
     [[nodiscard]] AudioInfo clone(Allocator* alloc = nullptr) const;
 };
 
 struct AudioHeaderOptions {
     bool read_metadata = true; // false => skip optional metadata chunks (e.g. trailing LIST INFO, ID3v1, VORBIS_COMMENT)
-    Allocator* allocator = nullptr;
 };
 
 struct WavHeader {
@@ -181,6 +188,9 @@ struct FlacHeader {
     u64 audio_offset = 0;
     SampleFormat native_sample_type = SampleFormat::I16;
     Array<FlacSeekPoint> seek_points;
+
+    FlacHeader() noexcept = default;
+    explicit FlacHeader(Allocator* alloc) noexcept : info(alloc), seek_points(alloc) {}
 };
 
 struct Mp3Header {
@@ -218,67 +228,69 @@ struct AudioDecodeOptions {
     bool read_metadata = true;         // false => skip optional metadata when decoding
     ChannelLayout layout = ChannelLayout::Interleaved;
     u64 max_frames = kDefaultMaxAudioFrames;
-    Allocator* allocator = nullptr;
 };
 
 struct AudioDecodeInfo {
     f64 sample_rate = 0.0;
     u16 bits_per_sample = 16;
-    u16 channels = 0;
+    u32 channels = 0;
     u64 frames = 0;
     u64 total_source_frames = 0;
     SampleFormat sample_type = SampleFormat::F64;
     ChannelLayout layout = ChannelLayout::Interleaved;
     AudioMetadata metadata;
+
+    AudioDecodeInfo() noexcept = default;
+    explicit AudioDecodeInfo(Allocator* alloc) noexcept : metadata(alloc) {}
 };
 
 // Allocates caller-owned output storage for `decode_*_into` once exact decoded dimensions are known.
 // Invoked only when `frames > 0`. Must return a slice of at least `frames * channels * sample_format_bytes(type)` bytes.
-using AudioOutputAllocFn = FunctionRef<Result<MutByteRef>(u64 frames, u16 channels, SampleFormat type)>;
+using AudioOutputAllocFn = FunctionRef<Result<MutByteRef>(u64 frames, u32 channels, SampleFormat type)>;
 
 struct AudioView {
     f64 sample_rate = 0.0;
-    u16 channels = 0;
+    u32 channels = 0;
     u64 frames = 0;
     SampleFormat sample_type = SampleFormat::F64;
     ChannelLayout layout = ChannelLayout::Interleaved;
     ByteRef data{};
 
-    [[nodiscard]] static AudioView from_u8(ArrayRef<u8> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_u8(ArrayRef<u8> samples, u64 frames, u32 channels, f64 sample_rate,
                                            ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::U8, layout, samples};
     }
 
-    [[nodiscard]] static AudioView from_i8(ArrayRef<i8> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_i8(ArrayRef<i8> samples, u64 frames, u32 channels, f64 sample_rate,
                                            ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::I8, layout,
                          ByteRef(reinterpret_cast<const u8*>(samples.data()), samples.size())};
     }
 
-    [[nodiscard]] static AudioView from_i16(ArrayRef<i16> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_i16(ArrayRef<i16> samples, u64 frames, u32 channels, f64 sample_rate,
                                             ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::I16, layout,
                          ByteRef(reinterpret_cast<const u8*>(samples.data()), samples.size() * sizeof(i16))};
     }
 
-    [[nodiscard]] static AudioView from_i24(ByteRef packed_le_bytes, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_i24(ByteRef packed_le_bytes, u64 frames, u32 channels, f64 sample_rate,
                                             ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::I24, layout, packed_le_bytes};
     }
 
-    [[nodiscard]] static AudioView from_i32(ArrayRef<i32> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_i32(ArrayRef<i32> samples, u64 frames, u32 channels, f64 sample_rate,
                                             ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::I32, layout,
                          ByteRef(reinterpret_cast<const u8*>(samples.data()), samples.size() * sizeof(i32))};
     }
 
-    [[nodiscard]] static AudioView from_f32(ArrayRef<f32> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_f32(ArrayRef<f32> samples, u64 frames, u32 channels, f64 sample_rate,
                                             ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::F32, layout,
                          ByteRef(reinterpret_cast<const u8*>(samples.data()), samples.size() * sizeof(f32))};
     }
 
-    [[nodiscard]] static AudioView from_f64(ArrayRef<f64> samples, u64 frames, u16 channels, f64 sample_rate,
+    [[nodiscard]] static AudioView from_f64(ArrayRef<f64> samples, u64 frames, u32 channels, f64 sample_rate,
                                             ChannelLayout layout = ChannelLayout::Interleaved) noexcept {
         return AudioView{sample_rate, channels, frames, SampleFormat::F64, layout,
                          ByteRef(reinterpret_cast<const u8*>(samples.data()), samples.size() * sizeof(f64))};
@@ -288,13 +300,16 @@ struct AudioView {
 struct AudioBuffer {
     f64 sample_rate = 0.0;
     u16 bits_per_sample = 16;
-    u16 channels = 0;
+    u32 channels = 0;
     u64 frames = 0;
     u64 total_source_frames = 0;
     SampleFormat sample_type = SampleFormat::F64;
     ChannelLayout layout = ChannelLayout::Interleaved;
     Array<u8> data;
     AudioMetadata metadata;
+
+    AudioBuffer() noexcept = default;
+    explicit AudioBuffer(Allocator* alloc) noexcept : data(alloc), metadata(alloc) {}
 
     [[nodiscard]] usize sample_count() const noexcept {
         return as<usize>(frames) * as<usize>(channels);
@@ -376,7 +391,6 @@ struct AudioEncodeOptions {
     StringRef title{};
     StringRef artist{};
     StringRef comment{};
-    Allocator* allocator = nullptr;
 };
 
 // Format sniffing (reads at most 16 bytes from `reader` or `bytes`)
@@ -397,141 +411,209 @@ struct AudioEncodeOptions {
 }
 
 // Header reading (reads only container headers / metadata — never full audio payloads)
-[[nodiscard]] Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<AiffHeader> read_aiff_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<AuHeader> read_au_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeaderOptions& opts = {});
-[[nodiscard]] Result<AudioHeader> read_audio_header_file(StringRef path, const AudioHeaderOptions& opts = {});
+[[nodiscard]] Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<AiffHeader> read_aiff_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<AuHeader> read_au_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeaderOptions& opts = {},
+                                                    Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioHeader> read_audio_header_file(StringRef path, const AudioHeaderOptions& opts = {},
+                                                         Allocator* alloc = nullptr);
 
-[[nodiscard]] inline Result<WavHeader> read_wav_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_wav_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<WavHeader> read_wav_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                       Allocator* alloc = nullptr) {
+    return read_wav_header(MemoryReader(bytes), opts, alloc);
 }
-[[nodiscard]] inline Result<AiffHeader> read_aiff_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_aiff_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AiffHeader> read_aiff_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                         Allocator* alloc = nullptr) {
+    return read_aiff_header(MemoryReader(bytes), opts, alloc);
 }
-[[nodiscard]] inline Result<AuHeader> read_au_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_au_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AuHeader> read_au_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                     Allocator* alloc = nullptr) {
+    return read_au_header(MemoryReader(bytes), opts, alloc);
 }
-[[nodiscard]] inline Result<FlacHeader> read_flac_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_flac_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<FlacHeader> read_flac_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                         Allocator* alloc = nullptr) {
+    return read_flac_header(MemoryReader(bytes), opts, alloc);
 }
-[[nodiscard]] inline Result<Mp3Header> read_mp3_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_mp3_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<Mp3Header> read_mp3_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                       Allocator* alloc = nullptr) {
+    return read_mp3_header(MemoryReader(bytes), opts, alloc);
 }
-[[nodiscard]] inline Result<AudioHeader> read_audio_header(ByteRef bytes, const AudioHeaderOptions& opts = {}) {
-    return read_audio_header(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioHeader> read_audio_header(ByteRef bytes, const AudioHeaderOptions& opts = {},
+                                                           Allocator* alloc = nullptr) {
+    return read_audio_header(MemoryReader(bytes), opts, alloc);
 }
 
 // Zero-copy streaming decoding directly into caller-allocated sample storage
 [[nodiscard]] Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeader& hdr,
-                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                                      Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHeader& hdr,
-                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                                       Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader& hdr,
-                                                     const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+                                                     const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                                     Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHeader& hdr,
-                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+                                                       const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                                       Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Header& hdr,
-                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out);
+                                                      const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                                      Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioDecodeInfo> decode_audio_into(const ByteReader& reader, const AudioDecodeOptions& opts,
-                                                        AudioOutputAllocFn alloc_out);
+                                                        AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr);
+
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeader& hdr,
+                                                             AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_wav_into(reader, hdr, AudioDecodeOptions{}, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHeader& hdr,
+                                                              AudioOutputAllocFn alloc_out,
+                                                              Allocator* alloc = nullptr) {
+    return decode_aiff_into(reader, hdr, AudioDecodeOptions{}, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_au_into(const ByteReader& reader, const AuHeader& hdr,
+                                                            AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_au_into(reader, hdr, AudioDecodeOptions{}, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHeader& hdr,
+                                                              AudioOutputAllocFn alloc_out,
+                                                              Allocator* alloc = nullptr) {
+    return decode_flac_into(reader, hdr, AudioDecodeOptions{}, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Header& hdr,
+                                                             AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_mp3_into(reader, hdr, AudioDecodeOptions{}, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_audio_into(const ByteReader& reader, AudioOutputAllocFn alloc_out,
+                                                               Allocator* alloc = nullptr) {
+    return decode_audio_into(reader, AudioDecodeOptions{}, alloc_out, alloc);
+}
 
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_wav_into(ByteRef bytes, const WavHeader& hdr,
                                                              const AudioDecodeOptions& opts,
-                                                             AudioOutputAllocFn alloc_out) {
-    return decode_wav_into(MemoryReader(bytes), hdr, opts, alloc_out);
+                                                             AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_wav_into(MemoryReader(bytes), hdr, opts, alloc_out, alloc);
 }
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_aiff_into(ByteRef bytes, const AiffHeader& hdr,
                                                               const AudioDecodeOptions& opts,
-                                                              AudioOutputAllocFn alloc_out) {
-    return decode_aiff_into(MemoryReader(bytes), hdr, opts, alloc_out);
+                                                              AudioOutputAllocFn alloc_out,
+                                                              Allocator* alloc = nullptr) {
+    return decode_aiff_into(MemoryReader(bytes), hdr, opts, alloc_out, alloc);
 }
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_au_into(ByteRef bytes, const AuHeader& hdr,
                                                             const AudioDecodeOptions& opts,
-                                                            AudioOutputAllocFn alloc_out) {
-    return decode_au_into(MemoryReader(bytes), hdr, opts, alloc_out);
+                                                            AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_au_into(MemoryReader(bytes), hdr, opts, alloc_out, alloc);
 }
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_flac_into(ByteRef bytes, const FlacHeader& hdr,
                                                               const AudioDecodeOptions& opts,
-                                                              AudioOutputAllocFn alloc_out) {
-    return decode_flac_into(MemoryReader(bytes), hdr, opts, alloc_out);
+                                                              AudioOutputAllocFn alloc_out,
+                                                              Allocator* alloc = nullptr) {
+    return decode_flac_into(MemoryReader(bytes), hdr, opts, alloc_out, alloc);
 }
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_mp3_into(ByteRef bytes, const Mp3Header& hdr,
                                                              const AudioDecodeOptions& opts,
-                                                             AudioOutputAllocFn alloc_out) {
-    return decode_mp3_into(MemoryReader(bytes), hdr, opts, alloc_out);
+                                                             AudioOutputAllocFn alloc_out, Allocator* alloc = nullptr) {
+    return decode_mp3_into(MemoryReader(bytes), hdr, opts, alloc_out, alloc);
 }
 [[nodiscard]] inline Result<AudioDecodeInfo> decode_audio_into(ByteRef bytes, const AudioDecodeOptions& opts,
-                                                               AudioOutputAllocFn alloc_out) {
-    return decode_audio_into(MemoryReader(bytes), opts, alloc_out);
+                                                               AudioOutputAllocFn alloc_out,
+                                                               Allocator* alloc = nullptr) {
+    return decode_audio_into(MemoryReader(bytes), opts, alloc_out, alloc);
+}
+[[nodiscard]] inline Result<AudioDecodeInfo> decode_audio_into(ByteRef bytes, AudioOutputAllocFn alloc_out,
+                                                               Allocator* alloc = nullptr) {
+    return decode_audio_into(MemoryReader(bytes), AudioDecodeOptions{}, alloc_out, alloc);
 }
 
 // Decoding into an owning AudioBuffer
-[[nodiscard]] Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+[[nodiscard]] Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                             Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioBuffer> decode_wav(const ByteReader& reader, const WavHeader& hdr,
-                                             const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_aiff(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+                                             const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> decode_aiff(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                              Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioBuffer> decode_aiff(const ByteReader& reader, const AiffHeader& hdr,
-                                              const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_au(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+                                              const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> decode_au(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                            Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioBuffer> decode_au(const ByteReader& reader, const AuHeader& hdr,
-                                            const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_flac(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+                                            const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> decode_flac(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                              Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioBuffer> decode_flac(const ByteReader& reader, const FlacHeader& hdr,
-                                              const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts = {});
+                                              const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                             Allocator* alloc = nullptr);
 [[nodiscard]] Result<AudioBuffer> decode_mp3(const ByteReader& reader, const Mp3Header& hdr,
-                                             const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> decode_audio(const ByteReader& reader, const AudioDecodeOptions& opts = {});
-[[nodiscard]] Result<AudioBuffer> read_audio(StringRef path, const AudioDecodeOptions& opts = {});
+                                             const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> decode_audio(const ByteReader& reader, const AudioDecodeOptions& opts = {},
+                                               Allocator* alloc = nullptr);
+[[nodiscard]] Result<AudioBuffer> read_audio(StringRef path, const AudioDecodeOptions& opts = {},
+                                             Allocator* alloc = nullptr);
 
-[[nodiscard]] inline Result<AudioBuffer> decode_wav(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_wav(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_wav(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                    Allocator* alloc = nullptr) {
+    return decode_wav(MemoryReader(bytes), opts, alloc);
 }
 [[nodiscard]] inline Result<AudioBuffer> decode_wav(ByteRef bytes, const WavHeader& hdr,
-                                                    const AudioDecodeOptions& opts = {}) {
-    return decode_wav(MemoryReader(bytes), hdr, opts);
+                                                    const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr) {
+    return decode_wav(MemoryReader(bytes), hdr, opts, alloc);
 }
-[[nodiscard]] inline Result<AudioBuffer> decode_aiff(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_aiff(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_aiff(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                     Allocator* alloc = nullptr) {
+    return decode_aiff(MemoryReader(bytes), opts, alloc);
 }
 [[nodiscard]] inline Result<AudioBuffer> decode_aiff(ByteRef bytes, const AiffHeader& hdr,
-                                                     const AudioDecodeOptions& opts = {}) {
-    return decode_aiff(MemoryReader(bytes), hdr, opts);
+                                                     const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr) {
+    return decode_aiff(MemoryReader(bytes), hdr, opts, alloc);
 }
-[[nodiscard]] inline Result<AudioBuffer> decode_au(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_au(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_au(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                   Allocator* alloc = nullptr) {
+    return decode_au(MemoryReader(bytes), opts, alloc);
 }
 [[nodiscard]] inline Result<AudioBuffer> decode_au(ByteRef bytes, const AuHeader& hdr,
-                                                   const AudioDecodeOptions& opts = {}) {
-    return decode_au(MemoryReader(bytes), hdr, opts);
+                                                   const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr) {
+    return decode_au(MemoryReader(bytes), hdr, opts, alloc);
 }
-[[nodiscard]] inline Result<AudioBuffer> decode_flac(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_flac(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_flac(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                     Allocator* alloc = nullptr) {
+    return decode_flac(MemoryReader(bytes), opts, alloc);
 }
 [[nodiscard]] inline Result<AudioBuffer> decode_flac(ByteRef bytes, const FlacHeader& hdr,
-                                                     const AudioDecodeOptions& opts = {}) {
-    return decode_flac(MemoryReader(bytes), hdr, opts);
+                                                     const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr) {
+    return decode_flac(MemoryReader(bytes), hdr, opts, alloc);
 }
-[[nodiscard]] inline Result<AudioBuffer> decode_mp3(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_mp3(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_mp3(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                    Allocator* alloc = nullptr) {
+    return decode_mp3(MemoryReader(bytes), opts, alloc);
 }
 [[nodiscard]] inline Result<AudioBuffer> decode_mp3(ByteRef bytes, const Mp3Header& hdr,
-                                                    const AudioDecodeOptions& opts = {}) {
-    return decode_mp3(MemoryReader(bytes), hdr, opts);
+                                                    const AudioDecodeOptions& opts = {}, Allocator* alloc = nullptr) {
+    return decode_mp3(MemoryReader(bytes), hdr, opts, alloc);
 }
-[[nodiscard]] inline Result<AudioBuffer> decode_audio(ByteRef bytes, const AudioDecodeOptions& opts = {}) {
-    return decode_audio(MemoryReader(bytes), opts);
+[[nodiscard]] inline Result<AudioBuffer> decode_audio(ByteRef bytes, const AudioDecodeOptions& opts = {},
+                                                      Allocator* alloc = nullptr) {
+    return decode_audio(MemoryReader(bytes), opts, alloc);
 }
 
 // Audio encoding
 [[nodiscard]] Result<Array<u8>> encode_audio(const AudioView& view, AudioFormat fmt,
-                                             const AudioEncodeOptions& opts = {});
-[[nodiscard]] Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts = {});
-[[nodiscard]] Result<Array<u8>> encode_aiff(const AudioView& view, const AudioEncodeOptions& opts = {});
-[[nodiscard]] Result<Array<u8>> encode_au(const AudioView& view, const AudioEncodeOptions& opts = {});
+                                             const AudioEncodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts = {},
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> encode_aiff(const AudioView& view, const AudioEncodeOptions& opts = {},
+                                            Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> encode_au(const AudioView& view, const AudioEncodeOptions& opts = {},
+                                          Allocator* alloc = nullptr);
 [[nodiscard]] Error write_audio(StringRef path, const AudioView& view, const AudioEncodeOptions& opts = {});
 
 } // namespace keel::audiofile

@@ -269,7 +269,7 @@ inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64
 } // namespace wav_detail
 } // namespace
 
-Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOptions& opts, Allocator* alloc) {
     const u64 file_len = reader.size();
     if (file_len < 12ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
@@ -286,7 +286,7 @@ Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOpt
         return ErrorCode::InvalidData;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     KEEL_TRY_ASSIGN(const wav_detail::WavChunks chunks,
                     wav_detail::scan_wav_chunks(reader, is_rf64, opts.read_metadata));
 
@@ -376,7 +376,8 @@ Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOpt
 }
 
 Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeader& hdr,
-                                        const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out) {
+                                        const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                        Allocator* alloc) {
     if (hdr.info.format != AudioFormat::Wav || hdr.info.channels == 0u || hdr.info.channels > 0xFFFFu ||
         !(hdr.info.sample_rate > 0.0)) [[unlikely]] {
         return ErrorCode::InvalidData;
@@ -401,9 +402,9 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
     const SampleFormat out_type =
         opts.native_sample_type ? wav_detail::wav_native_sample_type(hdr.format_tag, bps) : SampleFormat::F64;
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
 
-    AudioDecodeInfo dec;
+    AudioDecodeInfo dec(dst_alloc);
     dec.sample_rate = hdr.info.sample_rate;
     dec.bits_per_sample = bps;
     dec.channels = num_channels;
@@ -594,18 +595,20 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
     return dec;
 }
 
-Result<AudioBuffer> decode_wav(const ByteReader& reader, const WavHeader& hdr, const AudioDecodeOptions& opts) {
-    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
-        return decode_wav_into(reader, hdr, opts, alloc_out);
+Result<AudioBuffer> decode_wav(const ByteReader& reader, const WavHeader& hdr, const AudioDecodeOptions& opts,
+                               Allocator* alloc) {
+    return audio_detail::decode_to_buffer(alloc, [&](AudioOutputAllocFn alloc_out) {
+        return decode_wav_into(reader, hdr, opts, alloc_out, alloc);
     });
 }
 
-Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOptions& opts) {
-    KEEL_TRY_ASSIGN(WavHeader hdr, read_wav_header(reader, AudioHeaderOptions{opts.read_metadata, opts.allocator}));
-    return decode_wav(reader, hdr, opts);
+Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOptions& opts, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(WavHeader hdr, read_wav_header(reader, AudioHeaderOptions{opts.read_metadata}, scratch.allocator()));
+    return decode_wav(reader, hdr, opts, alloc);
 }
 
-Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts) {
+Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts, Allocator* alloc) {
     const ErrorCode v_ec = audio_detail::validate_encode_view(view);
     if (v_ec != ErrorCode::Ok) [[unlikely]] {
         return v_ec;
@@ -620,6 +623,9 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
 
     const u16 format_tag = use_float ? u16{3} : u16{1};
     const usize bytes_per_sample = as<usize>(bps / 8u);
+    if (view.channels > 0xFFFFu) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
     const usize block_align = as<usize>(view.channels) * bytes_per_sample;
     if (block_align > 0xFFFFu) [[unlikely]] {
         return ErrorCode::OutOfRange;
@@ -639,7 +645,7 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     const u64 data_size_u64 = view.frames * as<u64>(block_align);
     const u64 data_padded = data_size_u64 + (data_size_u64 & 1ULL);
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
     ArenaArray<u8> list_info(scratch.arena());
 
@@ -683,7 +689,7 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     audio_detail::write_fourcc(out, "fmt ");
     audio_detail::write_u32_le(out, 16u);
     audio_detail::write_u16_le(out, format_tag);
-    audio_detail::write_u16_le(out, view.channels);
+    audio_detail::write_u16_le(out, as<u16>(view.channels));
     audio_detail::write_u32_le(out, sample_rate_u32);
     audio_detail::write_u32_le(out, byte_rate);
     audio_detail::write_u16_le(out, as<u16>(block_align));
@@ -693,7 +699,7 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     audio_detail::write_u32_le(out, as<u32>(data_size_u64));
 
     for (u64 t = 0; t < view.frames; ++t) {
-        for (u16 ch = 0; ch < view.channels; ++ch) {
+        for (u32 ch = 0; ch < view.channels; ++ch) {
             const usize idx = audio_detail::sample_index(t, ch, view.frames, view.channels, view.layout);
             if (use_float) {
                 if (bps == 32u) {

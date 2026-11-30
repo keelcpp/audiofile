@@ -1150,11 +1150,11 @@ void test_file_io_and_robustness() {
     TEST_CHECK((custom_arena.used() & 7u) != 0u);
     const usize used_before = custom_arena.used();
 
-    auto arena_wav = encode_wav(v100, AudioEncodeOptions{.title = "ArenaMeta", .allocator = custom_arena.allocator()});
+    auto arena_wav = encode_wav(v100, AudioEncodeOptions{.title = "ArenaMeta"}, custom_arena.allocator());
     TEST_CHECK(arena_wav.is_ok() && arena_wav->allocator() == custom_arena.allocator());
 
     (void)custom_arena.alloc(1, 1); // Force odd offset again right before decoding F64 samples
-    auto arena_dec = decode_wav(MemoryReader(*arena_wav), AudioDecodeOptions{.allocator = custom_arena.allocator()});
+    auto arena_dec = decode_wav(MemoryReader(*arena_wav), AudioDecodeOptions{}, custom_arena.allocator());
     TEST_CHECK(arena_dec.is_ok());
     TEST_CHECK(arena_dec->data.allocator() == custom_arena.allocator());
     TEST_CHECK((reinterpret_cast<usize>(arena_dec->samples_f64().data()) & (alignof(f64) - 1u)) == 0u);
@@ -1273,7 +1273,7 @@ i32 cli_encode(StringRef fmt_str, u64 sr, u64 ch, u64 frames, SampleFormat st, u
 
     AudioView view{
         .sample_rate = keel::as<f64>(sr),
-        .channels = keel::as<u16>(ch),
+        .channels = keel::as<u32>(ch),
         .frames = frames,
         .sample_type = st,
         .layout = ChannelLayout::Interleaved,
@@ -1451,7 +1451,7 @@ void test_streaming_and_headers() {
 
         // Zero-copy decode_wav_into directly into caller Array<f64>
         Array<f64> direct_out;
-        auto alloc_fn = [&](u64 frames, u16 ch, SampleFormat st) -> Result<MutArrayRef<u8>> {
+        auto alloc_fn = [&](u64 frames, u32 ch, SampleFormat st) -> Result<MutArrayRef<u8>> {
             TEST_CHECK(frames == 200ULL && ch == 3u && st == SampleFormat::F64);
             direct_out.resize(keel::as<usize>(frames * ch));
             return MutArrayRef<u8>(reinterpret_cast<u8*>(direct_out.data()), direct_out.size() * sizeof(f64));

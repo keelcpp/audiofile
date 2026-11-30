@@ -35,20 +35,23 @@ struct MidiInfo {
     u64 total_notes = 0;
     String track_name;
 
+    MidiInfo() noexcept = default;
+    explicit MidiInfo(Allocator* alloc) noexcept : track_name(alloc) {}
+
     [[nodiscard]] MidiInfo clone(Allocator* alloc = nullptr) const;
 };
 
 struct MidiEncodeOptions {
     u16 ticks_per_quarter_note = 480;
     f64 tempo_bpm = 120.0;
-    Allocator* allocator = nullptr;
 };
 
 [[nodiscard]] bool is_midi(const ByteReader& reader) noexcept;
 [[nodiscard]] Result<MidiHeader> read_midi_header(const ByteReader& reader) noexcept;
 [[nodiscard]] Result<MidiInfo> read_midi_info(const ByteReader& reader, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<MidiNote>> decode_midi(const ByteReader& reader, Allocator* alloc = nullptr);
-[[nodiscard]] Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {});
+[[nodiscard]] Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {},
+                                            Allocator* alloc = nullptr);
 
 [[nodiscard]] inline bool is_midi(ByteRef bytes) noexcept { return is_midi(MemoryReader(bytes)); }
 [[nodiscard]] inline Result<MidiHeader> read_midi_header(ByteRef bytes) noexcept {

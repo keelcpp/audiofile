@@ -230,7 +230,7 @@ struct FrameWindow {
     return FrameWindow{s0, count};
 }
 
-[[nodiscard]] inline Result<Array<u8>> alloc_sample_buffer(u64 frames, u16 channels, SampleFormat sample_type,
+[[nodiscard]] inline Result<Array<u8>> alloc_sample_buffer(u64 frames, u32 channels, SampleFormat sample_type,
                                                            Allocator* alloc) {
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
     const usize elem_size = sample_format_bytes(sample_type);
@@ -263,7 +263,7 @@ struct FrameWindow {
     return out;
 }
 
-[[nodiscard]] constexpr usize sample_index(u64 frame, u16 ch, u64 total_frames, u16 total_channels,
+[[nodiscard]] constexpr usize sample_index(u64 frame, u32 ch, u64 total_frames, u32 total_channels,
                                            ChannelLayout layout) noexcept {
     if (layout == ChannelLayout::Planar) {
         return as<usize>(ch) * as<usize>(total_frames) + as<usize>(frame);
@@ -422,7 +422,7 @@ inline constexpr usize kStreamDecodeChunkBytes = 1024u * 1024u; // 1 MiB scratch
 }
 
 [[nodiscard]] inline Result<MutArrayRef<u8>> request_output_buffer(AudioOutputAllocFn alloc_out,
-                                                                   u64 frames, u16 channels,
+                                                                   u64 frames, u32 channels,
                                                                    SampleFormat sample_type) {
     if (alloc_out.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
@@ -448,15 +448,15 @@ inline constexpr usize kStreamDecodeChunkBytes = 1024u * 1024u; // 1 MiB scratch
 }
 
 template <typename DecodeIntoFn>
-[[nodiscard]] inline Result<AudioBuffer> decode_to_buffer(const AudioDecodeOptions& opts, DecodeIntoFn&& fn) {
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+[[nodiscard]] inline Result<AudioBuffer> decode_to_buffer(Allocator* alloc, DecodeIntoFn&& fn) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     Array<u8> storage(dst_alloc);
-    auto alloc_cb = [&](u64 frames, u16 channels, SampleFormat sample_type) -> Result<MutArrayRef<u8>> {
+    auto alloc_cb = [&](u64 frames, u32 channels, SampleFormat sample_type) -> Result<MutArrayRef<u8>> {
         KEEL_TRY_ASSIGN(storage, alloc_sample_buffer(frames, channels, sample_type, dst_alloc));
         return storage.as_mut_ref();
     };
     KEEL_TRY_ASSIGN(AudioDecodeInfo dec_info, fn(AudioOutputAllocFn(alloc_cb)));
-    AudioBuffer buf;
+    AudioBuffer buf(dst_alloc);
     buf.sample_rate = dec_info.sample_rate;
     buf.bits_per_sample = dec_info.bits_per_sample;
     buf.channels = dec_info.channels;

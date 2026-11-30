@@ -169,7 +169,7 @@ struct Id3ParseResult {
     Id3ParseResult res;
     res.audio_start = 0ULL;
     res.audio_end = file_len;
-    res.metadata = AudioMetadata{String(alloc), String(alloc), String(alloc)};
+    res.metadata = AudioMetadata(alloc);
 
     if (file_len >= 10ULL) {
         u8 hdr10[10]{};
@@ -1919,12 +1919,12 @@ void l12_apply_scf_384(const L12ScaleInfo& sci, const f32* scf, f32* dst) noexce
 } // namespace mp3_detail
 } // namespace
 
-Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOptions& opts, Allocator* alloc) {
     if (reader.size() < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     mp3_detail::Id3ParseResult id3 = mp3_detail::parse_id3_tags(reader, opts.read_metadata, dst_alloc);
     if (id3.truncated_id3v2) [[unlikely]] {
         return ErrorCode::EndOfFile;
@@ -2001,7 +2001,8 @@ Result<Mp3Header> read_mp3_header(const ByteReader& reader, const AudioHeaderOpt
 }
 
 Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Header& hdr,
-                                        const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out) {
+                                        const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                        Allocator* alloc) {
     if (opts.end_frame != Limits<u64>::kMax && opts.end_frame < opts.start_frame) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -2014,7 +2015,7 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     const u16 num_channels = as<u16>(hdr.info.channels);
 
     u64 start_pos = hdr.first_frame_offset;
@@ -2039,12 +2040,12 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
             ? Limits<u64>::kMax
             : ((opts.end_frame <= Limits<u64>::kMax - trim_start) ? (opts.end_frame + trim_start) : Limits<u64>::kMax);
 
+    ArenaTemp scratch_arena = get_scratch(dst_alloc);
     Array<f32> channel_pcm[2];
     for (u16 ch = 0; ch < num_channels; ++ch) {
-        channel_pcm[ch] = Array<f32>(dst_alloc);
+        channel_pcm[ch] = Array<f32>(scratch_arena.allocator());
     }
 
-    ArenaTemp scratch_arena = get_scratch(dst_alloc);
     mp3_detail::L3DecoderState* dec = scratch_arena.arena().create<mp3_detail::L3DecoderState>();
     mp3_detail::L3Scratch* scratch = scratch_arena.arena().create<mp3_detail::L3Scratch>();
     dec->reset();
@@ -2134,7 +2135,7 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
 
     const SampleFormat out_type = opts.native_sample_type ? SampleFormat::I16 : SampleFormat::F64;
 
-    AudioDecodeInfo out_info;
+    AudioDecodeInfo out_info(dst_alloc);
     out_info.sample_rate = hdr.info.sample_rate;
     out_info.bits_per_sample = 16u;
     out_info.channels = num_channels;
@@ -2186,15 +2187,17 @@ Result<AudioDecodeInfo> decode_mp3_into(const ByteReader& reader, const Mp3Heade
     return out_info;
 }
 
-Result<AudioBuffer> decode_mp3(const ByteReader& reader, const Mp3Header& hdr, const AudioDecodeOptions& opts) {
-    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
-        return decode_mp3_into(reader, hdr, opts, alloc_out);
+Result<AudioBuffer> decode_mp3(const ByteReader& reader, const Mp3Header& hdr, const AudioDecodeOptions& opts,
+                               Allocator* alloc) {
+    return audio_detail::decode_to_buffer(alloc, [&](AudioOutputAllocFn alloc_out) {
+        return decode_mp3_into(reader, hdr, opts, alloc_out, alloc);
     });
 }
 
-Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts) {
-    KEEL_TRY_ASSIGN(Mp3Header hdr, read_mp3_header(reader, AudioHeaderOptions{opts.read_metadata, opts.allocator}));
-    return decode_mp3(reader, hdr, opts);
+Result<AudioBuffer> decode_mp3(const ByteReader& reader, const AudioDecodeOptions& opts, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(Mp3Header hdr, read_mp3_header(reader, AudioHeaderOptions{opts.read_metadata}, scratch.allocator()));
+    return decode_mp3(reader, hdr, opts, alloc);
 }
 
 } // namespace keel::audiofile

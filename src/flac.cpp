@@ -349,7 +349,7 @@ void parse_seektable_bytes(const u8* d, usize len, Array<FlacSeekPoint>& out) {
 } // namespace flac_detail
 } // namespace
 
-Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderOptions& opts, Allocator* alloc) {
     const u64 file_len = reader.size();
     if (file_len < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
@@ -366,11 +366,10 @@ Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderO
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
-    FlacHeader out;
-    out.seek_points = Array<FlacSeekPoint>(dst_alloc);
+    FlacHeader out(dst_alloc);
 
     u32 sample_rate = 0u;
     u32 channels = 0u;
@@ -477,7 +476,8 @@ Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderO
 }
 
 Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHeader& hdr,
-                                         const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out) {
+                                         const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
+                                         Allocator* alloc) {
     if (opts.end_frame != Limits<u64>::kMax && opts.end_frame < opts.start_frame) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -495,7 +495,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
     // Choose nearest SEEKTABLE point <= start_frame when seeking into the stream.
@@ -517,7 +517,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
     ArenaArray<i64> subframe_buffers[8];
     const usize init_block = (hdr.max_block_size > 0u && hdr.max_block_size <= 65536u) ? hdr.max_block_size : 4096u;
     for (u16 ch = 0; ch < num_channels; ++ch) {
-        channel_buffers[ch] = Array<i32>(dst_alloc);
+        channel_buffers[ch] = Array<i32>(scratch.allocator());
         subframe_buffers[ch] = ArenaArray<i64>(scratch.arena(), init_block);
     }
 
@@ -825,7 +825,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
     const SampleFormat out_type =
         opts.native_sample_type ? flac_detail::flac_native_sample_type(bits_per_sample) : SampleFormat::F64;
 
-    AudioDecodeInfo dec;
+    AudioDecodeInfo dec(dst_alloc);
     dec.sample_rate = hdr.info.sample_rate;
     dec.bits_per_sample = as<u16>(bits_per_sample);
     dec.channels = num_channels;
@@ -895,15 +895,17 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
     return dec;
 }
 
-Result<AudioBuffer> decode_flac(const ByteReader& reader, const FlacHeader& hdr, const AudioDecodeOptions& opts) {
-    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
-        return decode_flac_into(reader, hdr, opts, alloc_out);
+Result<AudioBuffer> decode_flac(const ByteReader& reader, const FlacHeader& hdr, const AudioDecodeOptions& opts,
+                                Allocator* alloc) {
+    return audio_detail::decode_to_buffer(alloc, [&](AudioOutputAllocFn alloc_out) {
+        return decode_flac_into(reader, hdr, opts, alloc_out, alloc);
     });
 }
 
-Result<AudioBuffer> decode_flac(const ByteReader& reader, const AudioDecodeOptions& opts) {
-    KEEL_TRY_ASSIGN(FlacHeader hdr, read_flac_header(reader, AudioHeaderOptions{opts.read_metadata, opts.allocator}));
-    return decode_flac(reader, hdr, opts);
+Result<AudioBuffer> decode_flac(const ByteReader& reader, const AudioDecodeOptions& opts, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(FlacHeader hdr, read_flac_header(reader, AudioHeaderOptions{opts.read_metadata}, scratch.allocator()));
+    return decode_flac(reader, hdr, opts, alloc);
 }
 
 } // namespace keel::audiofile

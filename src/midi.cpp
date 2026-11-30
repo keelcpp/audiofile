@@ -7,7 +7,7 @@
 namespace keel::audiofile {
 
 MidiInfo MidiInfo::clone(Allocator* alloc) const {
-    MidiInfo copy;
+    MidiInfo copy(alloc);
     copy.format = format;
     copy.num_tracks = num_tracks;
     copy.ticks_per_quarter_note = ticks_per_quarter_note;
@@ -468,7 +468,7 @@ Result<Array<MidiNote>> decode_midi(const ByteReader& reader, Allocator* alloc) 
     return keel::move(smf.notes);
 }
 
-Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts) {
+Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts, Allocator* alloc) {
     if (opts.ticks_per_quarter_note == 0u || (opts.ticks_per_quarter_note & 0x8000u) != 0u) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
@@ -492,7 +492,7 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
         u8 data2 = 0;
     };
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
     ArenaArray<MidiOutEvent> events(scratch.arena(), notes.size() * 2u);
 
@@ -615,12 +615,8 @@ Error write_midi(StringRef path, ArrayRef<MidiNote> notes, const MidiEncodeOptio
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
-    ArenaTemp scratch = get_scratch(opts.allocator);
-    MidiEncodeOptions temp_opts = opts;
-    if (!temp_opts.allocator) {
-        temp_opts.allocator = scratch.allocator();
-    }
-    KEEL_TRY_ASSIGN(Array<u8> encoded, encode_midi(notes, temp_opts));
+    ArenaTemp scratch = get_scratch();
+    KEEL_TRY_ASSIGN(Array<u8> encoded, encode_midi(notes, opts, scratch.allocator()));
     return fs_write_file(path, encoded);
 }
 

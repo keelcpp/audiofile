@@ -7,7 +7,7 @@
 namespace keel::audiofile {
 
 AudioMetadata AudioMetadata::clone(Allocator* alloc) const {
-    AudioMetadata copy;
+    AudioMetadata copy(alloc);
     copy.title = title.clone(alloc);
     copy.artist = artist.clone(alloc);
     copy.comment = comment.clone(alloc);
@@ -15,7 +15,7 @@ AudioMetadata AudioMetadata::clone(Allocator* alloc) const {
 }
 
 AudioInfo AudioInfo::clone(Allocator* alloc) const {
-    AudioInfo copy;
+    AudioInfo copy(alloc);
     copy.format = format;
     copy.compression_method = compression_method.clone(alloc);
     copy.channels = channels;
@@ -30,7 +30,7 @@ AudioInfo AudioInfo::clone(Allocator* alloc) const {
 
 AudioBuffer AudioBuffer::clone(Allocator* alloc) const {
     Allocator* dst_alloc = alloc ? alloc : data.allocator();
-    AudioBuffer copy;
+    AudioBuffer copy(dst_alloc);
     copy.sample_rate = sample_rate;
     copy.bits_per_sample = bits_per_sample;
     copy.channels = channels;
@@ -40,12 +40,12 @@ AudioBuffer AudioBuffer::clone(Allocator* alloc) const {
     copy.layout = layout;
     if (!data.empty()) {
         auto aligned_res = audio_detail::alloc_sample_buffer(frames, channels, sample_type, dst_alloc);
-        if (aligned_res.is_ok()) {
+        if (aligned_res.is_ok() && aligned_res.value().size() >= data.size()) {
             copy.data = keel::move(aligned_res.value());
             mem_copy(copy.data.data(), data.data(), data.size());
+        } else {
+            copy.data = data.clone(dst_alloc);
         }
-    } else {
-        copy.data = Array<u8>(dst_alloc);
     }
     copy.metadata = metadata.clone(dst_alloc);
     return copy;
@@ -65,13 +65,13 @@ AudioFormat sniff_audio_format(const ByteReader& reader) noexcept {
     return AudioFormat::Unknown;
 }
 
-Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeaderOptions& opts) {
+Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeaderOptions& opts, Allocator* alloc) {
     if (reader.size() < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
     switch (sniff_audio_format(reader)) {
         case AudioFormat::Wav: {
-            KEEL_TRY_ASSIGN(WavHeader h, read_wav_header(reader, opts));
+            KEEL_TRY_ASSIGN(WavHeader h, read_wav_header(reader, opts, alloc));
             AudioHeader out;
             out.info = keel::move(h.info);
             out.native_sample_type = h.native_sample_type;
@@ -82,7 +82,7 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
             return out;
         }
         case AudioFormat::Aiff: {
-            KEEL_TRY_ASSIGN(AiffHeader h, read_aiff_header(reader, opts));
+            KEEL_TRY_ASSIGN(AiffHeader h, read_aiff_header(reader, opts, alloc));
             AudioHeader out;
             out.info = keel::move(h.info);
             out.native_sample_type = h.native_sample_type;
@@ -93,7 +93,7 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
             return out;
         }
         case AudioFormat::Au: {
-            KEEL_TRY_ASSIGN(AuHeader h, read_au_header(reader, opts));
+            KEEL_TRY_ASSIGN(AuHeader h, read_au_header(reader, opts, alloc));
             AudioHeader out;
             out.info = keel::move(h.info);
             out.native_sample_type = h.native_sample_type;
@@ -104,7 +104,7 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
             return out;
         }
         case AudioFormat::Flac: {
-            KEEL_TRY_ASSIGN(FlacHeader h, read_flac_header(reader, opts));
+            KEEL_TRY_ASSIGN(FlacHeader h, read_flac_header(reader, opts, alloc));
             AudioHeader out;
             out.info = keel::move(h.info);
             out.native_sample_type = h.native_sample_type;
@@ -115,7 +115,7 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
             return out;
         }
         case AudioFormat::Mp3: {
-            KEEL_TRY_ASSIGN(Mp3Header h, read_mp3_header(reader, opts));
+            KEEL_TRY_ASSIGN(Mp3Header h, read_mp3_header(reader, opts, alloc));
             AudioHeader out;
             out.info = keel::move(h.info);
             out.native_sample_type = SampleFormat::I16;
@@ -132,40 +132,41 @@ Result<AudioHeader> read_audio_header(const ByteReader& reader, const AudioHeade
     return ErrorCode::NotSupported;
 }
 
-Result<AudioHeader> read_audio_header_file(StringRef path, const AudioHeaderOptions& opts) {
+Result<AudioHeader> read_audio_header_file(StringRef path, const AudioHeaderOptions& opts, Allocator* alloc) {
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
     KEEL_TRY_ASSIGN(FileReader reader, FileReader::open(path));
-    return read_audio_header(reader, opts);
+    return read_audio_header(reader, opts, alloc);
 }
 
 Result<AudioDecodeInfo> decode_audio_into(const ByteReader& reader, const AudioDecodeOptions& opts,
-                                          AudioOutputAllocFn alloc_out) {
+                                          AudioOutputAllocFn alloc_out, Allocator* alloc) {
     if (reader.size() < 4ULL) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
-    const AudioHeaderOptions hdr_opts{opts.read_metadata, opts.allocator};
+    const AudioHeaderOptions hdr_opts{opts.read_metadata};
+    ArenaTemp scratch = get_scratch(alloc);
     switch (sniff_audio_format(reader)) {
         case AudioFormat::Wav: {
-            KEEL_TRY_ASSIGN(WavHeader h, read_wav_header(reader, hdr_opts));
-            return decode_wav_into(reader, h, opts, alloc_out);
+            KEEL_TRY_ASSIGN(WavHeader h, read_wav_header(reader, hdr_opts, scratch.allocator()));
+            return decode_wav_into(reader, h, opts, alloc_out, alloc);
         }
         case AudioFormat::Aiff: {
-            KEEL_TRY_ASSIGN(AiffHeader h, read_aiff_header(reader, hdr_opts));
-            return decode_aiff_into(reader, h, opts, alloc_out);
+            KEEL_TRY_ASSIGN(AiffHeader h, read_aiff_header(reader, hdr_opts, scratch.allocator()));
+            return decode_aiff_into(reader, h, opts, alloc_out, alloc);
         }
         case AudioFormat::Au: {
-            KEEL_TRY_ASSIGN(AuHeader h, read_au_header(reader, hdr_opts));
-            return decode_au_into(reader, h, opts, alloc_out);
+            KEEL_TRY_ASSIGN(AuHeader h, read_au_header(reader, hdr_opts, scratch.allocator()));
+            return decode_au_into(reader, h, opts, alloc_out, alloc);
         }
         case AudioFormat::Flac: {
-            KEEL_TRY_ASSIGN(FlacHeader h, read_flac_header(reader, hdr_opts));
-            return decode_flac_into(reader, h, opts, alloc_out);
+            KEEL_TRY_ASSIGN(FlacHeader h, read_flac_header(reader, hdr_opts, scratch.allocator()));
+            return decode_flac_into(reader, h, opts, alloc_out, alloc);
         }
         case AudioFormat::Mp3: {
-            KEEL_TRY_ASSIGN(Mp3Header h, read_mp3_header(reader, hdr_opts));
-            return decode_mp3_into(reader, h, opts, alloc_out);
+            KEEL_TRY_ASSIGN(Mp3Header h, read_mp3_header(reader, hdr_opts, scratch.allocator()));
+            return decode_mp3_into(reader, h, opts, alloc_out, alloc);
         }
         case AudioFormat::Midi:
         case AudioFormat::Unknown:
@@ -174,28 +175,29 @@ Result<AudioDecodeInfo> decode_audio_into(const ByteReader& reader, const AudioD
     return ErrorCode::NotSupported;
 }
 
-Result<AudioBuffer> decode_audio(const ByteReader& reader, const AudioDecodeOptions& opts) {
-    return audio_detail::decode_to_buffer(opts, [&](AudioOutputAllocFn alloc_out) {
-        return decode_audio_into(reader, opts, alloc_out);
+Result<AudioBuffer> decode_audio(const ByteReader& reader, const AudioDecodeOptions& opts, Allocator* alloc) {
+    return audio_detail::decode_to_buffer(alloc, [&](AudioOutputAllocFn alloc_out) {
+        return decode_audio_into(reader, opts, alloc_out, alloc);
     });
 }
 
-Result<AudioBuffer> read_audio(StringRef path, const AudioDecodeOptions& opts) {
+Result<AudioBuffer> read_audio(StringRef path, const AudioDecodeOptions& opts, Allocator* alloc) {
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
     }
     KEEL_TRY_ASSIGN(FileReader reader, FileReader::open(path));
-    return decode_audio(reader, opts);
+    return decode_audio(reader, opts, alloc);
 }
 
-Result<Array<u8>> encode_audio(const AudioView& view, AudioFormat fmt, const AudioEncodeOptions& opts) {
+Result<Array<u8>> encode_audio(const AudioView& view, AudioFormat fmt, const AudioEncodeOptions& opts,
+                               Allocator* alloc) {
     switch (fmt) {
         case AudioFormat::Wav:
-            return encode_wav(view, opts);
+            return encode_wav(view, opts, alloc);
         case AudioFormat::Aiff:
-            return encode_aiff(view, opts);
+            return encode_aiff(view, opts, alloc);
         case AudioFormat::Au:
-            return encode_au(view, opts);
+            return encode_au(view, opts, alloc);
         case AudioFormat::Flac:
         case AudioFormat::Mp3:
         case AudioFormat::Midi:
@@ -223,12 +225,8 @@ Error write_audio(StringRef path, const AudioView& view, const AudioEncodeOption
         return ErrorCode::NotSupported;
     }
 
-    ArenaTemp scratch = get_scratch(opts.allocator);
-    AudioEncodeOptions temp_opts = opts;
-    if (!temp_opts.allocator) {
-        temp_opts.allocator = scratch.allocator();
-    }
-    KEEL_TRY_ASSIGN(Array<u8> encoded, encode_audio(view, fmt, temp_opts));
+    ArenaTemp scratch = get_scratch();
+    KEEL_TRY_ASSIGN(Array<u8> encoded, encode_audio(view, fmt, opts, scratch.allocator()));
     return fs_write_file(path, encoded);
 }
 
