@@ -4,11 +4,25 @@
 
 namespace keel::audiofile {
 
+bool is_rf64(const ByteReader& reader) noexcept {
+    u8 hdr[12]{};
+    auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err() || r.value() < 12u) return false;
+    return mem_eq(hdr, "RF64", 4) && mem_eq(hdr + 8, "WAVE", 4);
+}
+
+bool is_bw64(const ByteReader& reader) noexcept {
+    u8 hdr[12]{};
+    auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
+    if (r.is_err() || r.value() < 12u) return false;
+    return mem_eq(hdr, "BW64", 4) && mem_eq(hdr + 8, "WAVE", 4);
+}
+
 bool is_wav(const ByteReader& reader) noexcept {
     u8 hdr[12]{};
     auto r = reader.read_at(0ULL, MutArrayRef<u8>(hdr, sizeof(hdr)));
     if (r.is_err() || r.value() < 12u) return false;
-    const bool is_riff = mem_eq(hdr, "RIFF", 4) || mem_eq(hdr, "RF64", 4);
+    const bool is_riff = mem_eq(hdr, "RIFF", 4) || mem_eq(hdr, "RF64", 4) || mem_eq(hdr, "BW64", 4);
     return is_riff && mem_eq(hdr + 8, "WAVE", 4);
 }
 
@@ -91,37 +105,6 @@ Result<WavChunks> scan_wav_chunks(const ByteReader& reader, bool is_rf64, bool r
     return out;
 }
 
-void parse_list_info_bytes(const u8* data, usize len, AudioMetadata& meta, Allocator* alloc) {
-    if (len < 4u || !mem_eq(data, "INFO", 4)) {
-        return;
-    }
-    usize pos = 4u;
-    while (pos + 8u <= len) {
-        const u8* tag = data + pos;
-        const u32 sub_size = audio_detail::read_u32_le(data + pos + 4u);
-        pos += 8u;
-        if (sub_size > len - pos) {
-            break;
-        }
-
-        if (mem_eq(tag, "INAM", 4)) {
-            meta.title = audio_detail::make_trimmed_string(data + pos, sub_size, alloc);
-        } else if (mem_eq(tag, "IART", 4)) {
-            meta.artist = audio_detail::make_trimmed_string(data + pos, sub_size, alloc);
-        } else if (mem_eq(tag, "ICMT", 4) || mem_eq(tag, "ICRD", 4)) {
-            if (meta.comment.empty() || mem_eq(tag, "ICMT", 4)) {
-                meta.comment = audio_detail::make_trimmed_string(data + pos, sub_size, alloc);
-            }
-        }
-
-        usize step = as<usize>(sub_size);
-        if ((step & 1u) != 0u && step < len - pos) {
-            ++step;
-        }
-        pos += step;
-    }
-}
-
 void parse_list_info(const ByteReader& reader, const RiffChunk& list_chunk, AudioMetadata& meta, Allocator* alloc) {
     const u64 file_len = reader.size();
     if (!list_chunk.found || list_chunk.size < 4ULL || list_chunk.offset > file_len ||
@@ -135,13 +118,13 @@ void parse_list_info(const ByteReader& reader, const RiffChunk& list_chunk, Audi
     const usize sz = as<usize>(list_chunk.size);
     const ArrayRef<u8> view = reader.contiguous_view();
     if (!view.empty()) {
-        parse_list_info_bytes(view.data() + as<usize>(list_chunk.offset), sz, meta, alloc);
+        audio_detail::parse_riff_list_info_bytes(view.data() + as<usize>(list_chunk.offset), sz, meta, alloc);
         return;
     }
     ArenaTemp scratch = get_scratch(alloc);
     Array<u8> buf(sz, u8{0}, scratch.allocator());
     if (reader.read_exact(list_chunk.offset, buf.as_mut_ref()).is_ok()) {
-        parse_list_info_bytes(buf.data(), sz, meta, alloc);
+        audio_detail::parse_riff_list_info_bytes(buf.data(), sz, meta, alloc);
     }
 }
 
@@ -170,102 +153,6 @@ void parse_list_info(const ByteReader& reader, const RiffChunk& list_chunk, Audi
     return SampleFormat::I32;
 }
 
-template <typename SampleDecodeFn>
-inline void decode_chunk_f64(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                             usize frame_stride, usize bytes_per_sample, ChannelLayout layout, f64* dst,
-                             SampleDecodeFn&& decode_sample) noexcept {
-    const usize n = as<usize>(chunk_frames);
-    if (layout == ChannelLayout::Planar) {
-        const usize stride_out = as<usize>(total_frames);
-        const usize base_off = as<usize>(out_off);
-        if (num_channels == 1u) {
-            f64* d0 = dst + base_off;
-            const u8* p = raw;
-            for (usize t = 0; t < n; ++t, p += frame_stride) {
-                d0[t] = decode_sample(p);
-            }
-        } else if (num_channels == 2u) {
-            f64* d0 = dst + base_off;
-            f64* d1 = dst + stride_out + base_off;
-            const u8* p = raw;
-            for (usize t = 0; t < n; ++t, p += frame_stride) {
-                d0[t] = decode_sample(p);
-                d1[t] = decode_sample(p + bytes_per_sample);
-            }
-        } else if (num_channels == 3u) {
-            f64* d0 = dst + base_off;
-            f64* d1 = dst + stride_out + base_off;
-            f64* d2 = dst + 2u * stride_out + base_off;
-            const u8* p = raw;
-            const usize off1 = bytes_per_sample;
-            const usize off2 = 2u * bytes_per_sample;
-            for (usize t = 0; t < n; ++t, p += frame_stride) {
-                d0[t] = decode_sample(p);
-                d1[t] = decode_sample(p + off1);
-                d2[t] = decode_sample(p + off2);
-            }
-        } else if (num_channels <= 8u) {
-            f64* ch_dst[8]{};
-            for (u16 ch = 0; ch < num_channels; ++ch) {
-                ch_dst[ch] = dst + as<usize>(ch) * stride_out + base_off;
-            }
-            const u8* p = raw;
-            for (usize t = 0; t < n; ++t, p += frame_stride) {
-                const u8* s = p;
-                for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                    ch_dst[ch][t] = decode_sample(s);
-                }
-            }
-        } else {
-            const u8* p = raw;
-            for (usize t = 0; t < n; ++t, p += frame_stride) {
-                const u8* s = p;
-                const usize pos = base_off + t;
-                for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                    dst[as<usize>(ch) * stride_out + pos] = decode_sample(s);
-                }
-            }
-        }
-    } else {
-        f64* out_p = dst + as<usize>(out_off) * as<usize>(num_channels);
-        const u8* p = raw;
-        for (usize t = 0; t < n; ++t, p += frame_stride) {
-            const u8* s = p;
-            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                *out_p++ = decode_sample(s);
-            }
-        }
-    }
-}
-
-template <typename OutT, typename SampleDecodeFn>
-inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                               usize frame_stride, usize bytes_per_sample, ChannelLayout layout, OutT* dst,
-                               SampleDecodeFn&& decode_sample) noexcept {
-    const usize n = as<usize>(chunk_frames);
-    if (layout == ChannelLayout::Planar) {
-        const usize stride_out = as<usize>(total_frames);
-        const usize base_off = as<usize>(out_off);
-        const u8* p = raw;
-        for (usize t = 0; t < n; ++t, p += frame_stride) {
-            const u8* s = p;
-            const usize pos = base_off + t;
-            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                dst[as<usize>(ch) * stride_out + pos] = decode_sample(s);
-            }
-        }
-    } else {
-        OutT* out_p = dst + as<usize>(out_off) * as<usize>(num_channels);
-        const u8* p = raw;
-        for (usize t = 0; t < n; ++t, p += frame_stride) {
-            const u8* s = p;
-            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                *out_p++ = decode_sample(s);
-            }
-        }
-    }
-}
-
 } // namespace wav_detail
 } // namespace
 
@@ -280,15 +167,16 @@ Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOpt
     if (rerr.is_err()) [[unlikely]] {
         return rerr;
     }
-    const bool is_rf64 = mem_eq(riff_hdr, "RF64", 4);
-    const bool is_riff = mem_eq(riff_hdr, "RIFF", 4);
-    if ((!is_riff && !is_rf64) || !mem_eq(riff_hdr + 8, "WAVE", 4)) [[unlikely]] {
+    const bool is_rf64_tag = mem_eq(riff_hdr, "RF64", 4);
+    const bool is_bw64_tag = mem_eq(riff_hdr, "BW64", 4);
+    const bool is_riff_tag = mem_eq(riff_hdr, "RIFF", 4);
+    if ((!is_riff_tag && !is_rf64_tag && !is_bw64_tag) || !mem_eq(riff_hdr + 8, "WAVE", 4)) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
 
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
     KEEL_TRY_ASSIGN(const wav_detail::WavChunks chunks,
-                    wav_detail::scan_wav_chunks(reader, is_rf64, opts.read_metadata));
+                    wav_detail::scan_wav_chunks(reader, is_rf64_tag || is_bw64_tag, opts.read_metadata));
 
     if (!chunks.fmt.found || chunks.fmt.size < 16ULL) [[unlikely]] {
         return ErrorCode::InvalidData;
@@ -321,11 +209,12 @@ Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOpt
     WavHeader out;
     out.format_tag = format_tag;
     out.block_align = block_align;
-    out.is_rf64 = is_rf64;
+    out.is_rf64 = is_rf64_tag;
+    out.is_bw64 = is_bw64_tag;
     out.has_data = chunks.data.found;
     out.native_sample_type = wav_detail::wav_native_sample_type(format_tag, bits_per_sample);
 
-    out.info.format = AudioFormat::Wav;
+    out.info.format = is_rf64_tag ? AudioFormat::Rf64 : (is_bw64_tag ? AudioFormat::Bw64 : AudioFormat::Wav);
     out.info.channels = num_channels;
     out.info.sample_rate = as<f64>(sample_rate);
     out.info.bits_per_sample = bits_per_sample;
@@ -378,7 +267,9 @@ Result<WavHeader> read_wav_header(const ByteReader& reader, const AudioHeaderOpt
 Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeader& hdr,
                                         const AudioDecodeOptions& opts, AudioOutputAllocFn alloc_out,
                                         Allocator* alloc) {
-    if (hdr.info.format != AudioFormat::Wav || hdr.info.channels == 0u || hdr.info.channels > 0xFFFFu ||
+    const bool valid_fmt = (hdr.info.format == AudioFormat::Wav || hdr.info.format == AudioFormat::Rf64 ||
+                            hdr.info.format == AudioFormat::Bw64);
+    if (!valid_fmt || hdr.info.channels == 0u || hdr.info.channels > 0xFFFFu ||
         !(hdr.info.sample_rate > 0.0)) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
@@ -447,7 +338,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 2u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 2u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::read_i16_le(s)) * kScale;
                                                  });
@@ -457,7 +348,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 3u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 3u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::read_i24_le(s)) * kScale;
                                                  });
@@ -467,7 +358,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::read_i32_le(s)) * kScale;
                                                  });
@@ -477,7 +368,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return (as<f64>(*s) - 128.0) * kScale;
                                                  });
@@ -486,7 +377,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::read_f32_le(s));
                                                  });
@@ -495,7 +386,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 8u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 8u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return audio_detail::read_f64_le(s);
                                                  });
@@ -505,7 +396,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::decode_a_law(*s)) * kScale;
                                                  });
@@ -515,7 +406,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_f64(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                  [](const u8* s) noexcept {
                                                      return as<f64>(audio_detail::decode_mu_law(*s)) * kScale;
                                                  });
@@ -526,7 +417,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
                                                [](const u8* s) noexcept { return audio_detail::read_f32_le(s); });
             });
     } else if (out_type == SampleFormat::F64) {
@@ -534,7 +425,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 8u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 8u, layout, dst,
                                                [](const u8* s) noexcept { return audio_detail::read_f64_le(s); });
             });
     } else if (out_type == SampleFormat::U8) {
@@ -542,7 +433,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, frame_stride, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                [](const u8* s) noexcept { return *s; });
             });
     } else if (out_type == SampleFormat::I16) {
@@ -551,14 +442,14 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                                                    [](const u8* s) noexcept { return audio_detail::decode_a_law(*s); });
                 });
         } else if (format_tag == 7u) {
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_typed(
+                    audio_detail::decode_pcm_chunk_typed(
                         raw, cf, off, nframes, num_channels, frame_stride, 1u, layout, dst,
                         [](const u8* s) noexcept { return audio_detail::decode_mu_law(*s); });
                 });
@@ -566,7 +457,7 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 2u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 2u, layout, dst,
                                                    [](const u8* s) noexcept { return audio_detail::read_i16_le(s); });
                 });
         }
@@ -576,14 +467,14 @@ Result<AudioDecodeInfo> decode_wav_into(const ByteReader& reader, const WavHeade
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 3u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 3u, layout, dst,
                                                    [](const u8* s) noexcept { return audio_detail::read_i24_le(s); });
                 });
         } else {
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, frame_stride, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    wav_detail::decode_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, num_channels, frame_stride, 4u, layout, dst,
                                                    [](const u8* s) noexcept { return audio_detail::read_i32_le(s); });
                 });
         }
@@ -608,7 +499,11 @@ Result<AudioBuffer> decode_wav(const ByteReader& reader, const AudioDecodeOption
     return decode_wav(reader, hdr, opts, alloc);
 }
 
-Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts, Allocator* alloc) {
+namespace {
+namespace wav_detail {
+
+[[nodiscard]] Result<Array<u8>> encode_wav_container(const AudioView& view, const AudioEncodeOptions& opts,
+                                                     AudioFormat container_fmt, Allocator* alloc) {
     const ErrorCode v_ec = audio_detail::validate_encode_view(view);
     if (v_ec != ErrorCode::Ok) [[unlikely]] {
         return v_ec;
@@ -639,7 +534,7 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     const u64 byte_rate_u64 = as<u64>(sample_rate_u32) * as<u64>(block_align);
     const u32 byte_rate = (byte_rate_u64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : as<u32>(byte_rate_u64);
 
-    if (view.frames > 0xFFFFFFFFULL / as<u64>(block_align)) [[unlikely]] {
+    if (view.frames > (Limits<u64>::kMax - 128ULL) / as<u64>(block_align)) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
     const u64 data_size_u64 = view.frames * as<u64>(block_align);
@@ -648,43 +543,49 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
     ArenaArray<u8> list_info(scratch.arena());
-
-    if (!opts.title.empty() || !opts.artist.empty() || !opts.comment.empty()) {
-        auto append_subchunk = [&](const char (&id)[5], StringRef text) -> ErrorCode {
-            if (text.empty()) return ErrorCode::Ok;
-            if (text.size() >= 0xFFFFFFFFu) [[unlikely]] {
-                return ErrorCode::OutOfRange;
-            }
-            audio_detail::write_fourcc(list_info, id);
-            const u32 sz = as<u32>(text.size() + 1u);
-            audio_detail::write_u32_le(list_info, sz);
-            list_info.append(ArrayRef<u8>(reinterpret_cast<const u8*>(text.data()), text.size()));
-            list_info.push_back(0u);
-            if ((sz & 1u) != 0u) {
-                list_info.push_back(0u);
-            }
-            return ErrorCode::Ok;
-        };
-
-        audio_detail::write_fourcc(list_info, "INFO");
-        if (append_subchunk("INAM", opts.title) != ErrorCode::Ok ||
-            append_subchunk("IART", opts.artist) != ErrorCode::Ok ||
-            append_subchunk("ICMT", opts.comment) != ErrorCode::Ok) [[unlikely]] {
-            return ErrorCode::OutOfRange;
-        }
+    const ErrorCode m_ec = audio_detail::build_riff_list_info_payload(opts, list_info);
+    if (m_ec != ErrorCode::Ok) [[unlikely]] {
+        return m_ec;
     }
 
     const u64 list_total = list_info.empty() ? 0ULL : (8ULL + as<u64>(list_info.size()));
-    const u64 riff_size_u64 = 4ULL + (8ULL + 16ULL) + (8ULL + data_padded) + list_total;
-    if (riff_size_u64 > 0xFFFFFFFFULL) [[unlikely]] {
+    const u64 std_riff_size = 4ULL + (8ULL + 16ULL) + (8ULL + data_padded) + list_total;
+
+    AudioFormat eff_fmt = container_fmt;
+    if (eff_fmt == AudioFormat::Wav && (data_size_u64 >= 0xFFFFFFFFULL || std_riff_size >= 0xFFFFFFFFULL)) {
+        eff_fmt = AudioFormat::Rf64;
+    }
+
+    const bool use_64bit = (eff_fmt == AudioFormat::Rf64 || eff_fmt == AudioFormat::Bw64);
+    const u64 ds64_total = use_64bit ? (8ULL + 28ULL) : 0ULL;
+    const u64 riff_size_u64 = 4ULL + ds64_total + (8ULL + 16ULL) + (8ULL + data_padded) + list_total;
+    const u64 total_file_bytes = riff_size_u64 + 8ULL;
+    if (total_file_bytes > as<u64>(Limits<usize>::kMax)) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
 
-    Array<u8> out = Array<u8>::with_capacity(as<usize>(riff_size_u64 + 8ULL), dst_alloc);
+    Array<u8> out = Array<u8>::with_capacity(as<usize>(total_file_bytes), dst_alloc);
 
-    audio_detail::write_fourcc(out, "RIFF");
-    audio_detail::write_u32_le(out, as<u32>(riff_size_u64));
+    if (eff_fmt == AudioFormat::Rf64) {
+        audio_detail::write_fourcc(out, "RF64");
+        audio_detail::write_u32_le(out, 0xFFFFFFFFu);
+    } else if (eff_fmt == AudioFormat::Bw64) {
+        audio_detail::write_fourcc(out, "BW64");
+        audio_detail::write_u32_le(out, 0xFFFFFFFFu);
+    } else {
+        audio_detail::write_fourcc(out, "RIFF");
+        audio_detail::write_u32_le(out, as<u32>(riff_size_u64));
+    }
     audio_detail::write_fourcc(out, "WAVE");
+
+    if (use_64bit) {
+        audio_detail::write_fourcc(out, "ds64");
+        audio_detail::write_u32_le(out, 28u);
+        audio_detail::write_u64_le(out, riff_size_u64);
+        audio_detail::write_u64_le(out, data_size_u64);
+        audio_detail::write_u64_le(out, view.frames);
+        audio_detail::write_u32_le(out, 0u);
+    }
 
     audio_detail::write_fourcc(out, "fmt ");
     audio_detail::write_u32_le(out, 16u);
@@ -696,28 +597,20 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     audio_detail::write_u16_le(out, bps);
 
     audio_detail::write_fourcc(out, "data");
-    audio_detail::write_u32_le(out, as<u32>(data_size_u64));
+    audio_detail::write_u32_le(out, use_64bit ? 0xFFFFFFFFu : as<u32>(data_size_u64));
 
-    for (u64 t = 0; t < view.frames; ++t) {
-        for (u32 ch = 0; ch < view.channels; ++ch) {
-            const usize idx = audio_detail::sample_index(t, ch, view.frames, view.channels, view.layout);
-            if (use_float) {
-                if (bps == 32u) {
-                    audio_detail::write_f32_le(out, audio_detail::view_sample_f32(view, idx));
-                } else {
-                    audio_detail::write_f64_le(out, audio_detail::view_sample_f64(view, idx));
-                }
-            } else if (bps == 8u) {
-                out.push_back(audio_detail::view_sample_u8_pcm(view, idx));
-            } else if (bps == 16u) {
-                audio_detail::write_u16_le(out, as<u16>(audio_detail::view_sample_i16_pcm(view, idx)));
-            } else if (bps == 24u) {
-                audio_detail::write_i24_le(out, audio_detail::view_sample_i24_pcm(view, idx));
-            } else {
-                audio_detail::write_u32_le(out, as<u32>(audio_detail::view_sample_i32_pcm(view, idx)));
-            }
-        }
+    const SampleFormat target_fmt =
+        use_float ? ((bps == 32u) ? SampleFormat::F32 : SampleFormat::F64)
+                  : ((bps == 8u) ? SampleFormat::U8
+                                 : ((bps == 16u) ? SampleFormat::I16
+                                                 : ((bps == 24u) ? SampleFormat::I24 : SampleFormat::I32)));
+    MemoryWriter mw(out);
+    audio_detail::DitherRng rng(opts.dither_seed);
+    const Error werr = audio_detail::write_pcm_frames_to_writer(mw, view, target_fmt, false, opts.dither, rng);
+    if (werr.is_err()) [[unlikely]] {
+        return werr.code;
     }
+
     if ((data_size_u64 & 1ULL) != 0ULL) {
         out.push_back(0u);
     }
@@ -729,6 +622,21 @@ Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& op
     }
 
     return out;
+}
+
+} // namespace wav_detail
+} // namespace
+
+Result<Array<u8>> encode_wav(const AudioView& view, const AudioEncodeOptions& opts, Allocator* alloc) {
+    return wav_detail::encode_wav_container(view, opts, AudioFormat::Wav, alloc);
+}
+
+Result<Array<u8>> encode_rf64(const AudioView& view, const AudioEncodeOptions& opts, Allocator* alloc) {
+    return wav_detail::encode_wav_container(view, opts, AudioFormat::Rf64, alloc);
+}
+
+Result<Array<u8>> encode_bw64(const AudioView& view, const AudioEncodeOptions& opts, Allocator* alloc) {
+    return wav_detail::encode_wav_container(view, opts, AudioFormat::Bw64, alloc);
 }
 
 } // namespace keel::audiofile

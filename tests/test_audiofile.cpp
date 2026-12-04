@@ -2,6 +2,7 @@
 #include "keel/midi.h"
 
 #include "keel/arena.h"
+#include "keel/bits.h"
 #include "keel/format.h"
 #include "keel/fs.h"
 #include "keel/math.h"
@@ -238,16 +239,33 @@ void test_sniffing_and_helpers() {
     TEST_CHECK(sample_format_bytes(SampleFormat::F32) == 4);
     TEST_CHECK(sample_format_bytes(SampleFormat::F64) == 8);
 
+    TEST_CHECK(keel::as<u8>(AudioFormat::Unknown) == 0u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Wav) == 1u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Flac) == 2u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Mp3) == 3u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Aiff) == 4u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Au) == 5u);
+    TEST_CHECK(keel::as<u8>(AudioFormat::Midi) == 6u);
+
     TEST_CHECK(audio_format_name(AudioFormat::Wav) == "wav");
     TEST_CHECK(audio_format_name(AudioFormat::Flac) == "flac");
     TEST_CHECK(audio_format_name(AudioFormat::Mp3) == "mp3");
     TEST_CHECK(audio_format_name(AudioFormat::Aiff) == "aiff");
     TEST_CHECK(audio_format_name(AudioFormat::Au) == "au");
     TEST_CHECK(audio_format_name(AudioFormat::Midi) == "midi");
+    TEST_CHECK(audio_format_name(AudioFormat::W64) == "w64");
+    TEST_CHECK(audio_format_name(AudioFormat::Rf64) == "rf64");
+    TEST_CHECK(audio_format_name(AudioFormat::Bw64) == "bw64");
+    TEST_CHECK(audio_format_name(AudioFormat::Caf) == "caf");
+    TEST_CHECK(audio_format_name(AudioFormat::RawPcm) == "raw_pcm");
     TEST_CHECK(audio_format_name(AudioFormat::Unknown) == "unknown");
 
     MemoryReader empty{};
     TEST_CHECK(!is_wav(empty));
+    TEST_CHECK(!is_rf64(empty));
+    TEST_CHECK(!is_bw64(empty));
+    TEST_CHECK(!is_w64(empty));
+    TEST_CHECK(!is_caf(empty));
     TEST_CHECK(!is_flac(empty));
     TEST_CHECK(!is_mp3(empty));
     TEST_CHECK(!is_aiff(empty));
@@ -257,6 +275,9 @@ void test_sniffing_and_helpers() {
 
     const u8 wav_hdr[] = {'R', 'I', 'F', 'F', 0x24, 0, 0, 0, 'W', 'A', 'V', 'E'};
     const u8 rf64_hdr[] = {'R', 'F', '6', '4', 0xFF, 0xFF, 0xFF, 0xFF, 'W', 'A', 'V', 'E'};
+    const u8 bw64_hdr[] = {'B', 'W', '6', '4', 0xFF, 0xFF, 0xFF, 0xFF, 'W', 'A', 'V', 'E'};
+    const u8 w64_hdr[] = {'r', 'i', 'f', 'f', 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00};
+    const u8 caf_hdr[] = {'c', 'a', 'f', 'f', 0x00, 0x01, 0x00, 0x00};
     const u8 flac_hdr[] = {'f', 'L', 'a', 'C', 0x80, 0, 0, 34};
     const u8 mp3_id3[] = {'I', 'D', '3', 3, 0, 0, 0, 0, 0, 0};
     const u8 mp3_sync[] = {0xFF, 0xFB, 0x90, 0x00};
@@ -265,8 +286,16 @@ void test_sniffing_and_helpers() {
     const u8 au_hdr[] = {'.', 's', 'n', 'd', 0, 0, 0, 24};
     const u8 midi_hdr[] = {'M', 'T', 'h', 'd', 0, 0, 0, 6};
 
+    TEST_CHECK(is_rf64(rf64_hdr) && !is_rf64(wav_hdr));
+    TEST_CHECK(is_bw64(bw64_hdr) && !is_bw64(wav_hdr));
+    TEST_CHECK(is_w64(w64_hdr) && !is_w64(wav_hdr));
+    TEST_CHECK(is_caf(caf_hdr) && !is_caf(wav_hdr));
+
     TEST_CHECK(sniff_audio_format(MemoryReader(wav_hdr)) == AudioFormat::Wav);
-    TEST_CHECK(sniff_audio_format(MemoryReader(rf64_hdr)) == AudioFormat::Wav);
+    TEST_CHECK(sniff_audio_format(MemoryReader(rf64_hdr)) == AudioFormat::Rf64);
+    TEST_CHECK(sniff_audio_format(MemoryReader(bw64_hdr)) == AudioFormat::Bw64);
+    TEST_CHECK(sniff_audio_format(MemoryReader(w64_hdr)) == AudioFormat::W64);
+    TEST_CHECK(sniff_audio_format(MemoryReader(caf_hdr)) == AudioFormat::Caf);
     TEST_CHECK(sniff_audio_format(MemoryReader(flac_hdr)) == AudioFormat::Flac);
     TEST_CHECK(sniff_audio_format(MemoryReader(mp3_id3)) == AudioFormat::Mp3);
     TEST_CHECK(sniff_audio_format(MemoryReader(mp3_sync)) == AudioFormat::Mp3);
@@ -1121,7 +1150,7 @@ void test_file_io_and_robustness() {
     TEST_CHECK(decode_au(MemoryReader(*valid_au), AudioDecodeOptions{.max_frames = 50}).error().code == ErrorCode::OutOfRange);
 
     // Invalid encode options & unsupported encoders
-    TEST_CHECK(encode_audio(v100, AudioFormat::Flac).error().code == ErrorCode::NotSupported);
+    TEST_CHECK(encode_audio(v100, AudioFormat::Flac).is_ok());
     TEST_CHECK(encode_audio(v100, AudioFormat::Mp3).error().code == ErrorCode::NotSupported);
     TEST_CHECK(encode_wav(v100, AudioEncodeOptions{.bits_per_sample = 12}).error().code == ErrorCode::InvalidArgument);
     TEST_CHECK(encode_wav(v100, AudioEncodeOptions{.bits_per_sample = 16, .float_samples = true}).error().code ==
@@ -1721,6 +1750,642 @@ void test_streaming_and_headers() {
     }
 }
 
+// ============================================================================
+// 10. Broadcast & Apple Containers: RF64, BW64, Wave64, CAF (LE/BE/-1), RawPCM
+// ============================================================================
+void test_broadcast_and_apple_containers() {
+    const u64 frames = 257ULL; // Odd frame count to exercise 2-byte and 8-byte alignment padding
+    const f64 fs = 48000.0;
+    Array<f64> stereo_in(keel::as<usize>(frames * 2ULL));
+    for (u64 t = 0ULL; t < frames; ++t) {
+        stereo_in[keel::as<usize>(t * 2ULL + 0ULL)] = 0.75 * keel::sin(kTau * 440.0 * keel::as<f64>(t) / fs);
+        stereo_in[keel::as<usize>(t * 2ULL + 1ULL)] = -0.60 * keel::cos(kTau * 1000.0 * keel::as<f64>(t) / fs);
+    }
+    const AudioView view = AudioView::from_f64(stereo_in, frames, 2u, fs, ChannelLayout::Interleaved);
+
+    // (A) RF64 & EBU BW64 round-trip + metadata + streaming slice
+    for (AudioFormat bfmt : {AudioFormat::Rf64, AudioFormat::Bw64}) {
+        auto enc24 = encode_audio(view, bfmt,
+                                  AudioEncodeOptions{
+                                      .bits_per_sample = 24u,
+                                      .title = "Broadcast Master",
+                                      .artist = "EBU Tech",
+                                      .comment = "ITU-R BS.2088",
+                                  });
+        TEST_CHECK(enc24.is_ok());
+        TEST_CHECK(sniff_audio_format(*enc24) == bfmt);
+        TEST_CHECK(is_wav(*enc24));
+        if (bfmt == AudioFormat::Rf64) {
+            TEST_CHECK(is_rf64(*enc24) && !is_bw64(*enc24));
+        } else {
+            TEST_CHECK(is_bw64(*enc24) && !is_rf64(*enc24));
+        }
+
+        CountingByteReader cr(*enc24);
+        auto whdr = read_wav_header(cr);
+        TEST_CHECK(whdr.is_ok() && whdr->info.format == bfmt);
+        TEST_CHECK((bfmt == AudioFormat::Rf64) ? whdr->is_rf64 : whdr->is_bw64);
+        TEST_CHECK(whdr->info.total_frames == frames && whdr->info.bits_per_sample == 24u);
+        TEST_CHECK(whdr->info.metadata.title == "Broadcast Master" && whdr->info.metadata.artist == "EBU Tech" &&
+                   whdr->info.metadata.comment == "ITU-R BS.2088");
+
+        auto ghdr = read_audio_header(cr);
+        TEST_CHECK(ghdr.is_ok() && ghdr->info.format == bfmt && ghdr->is_seekable);
+
+        auto dec = decode_audio(cr);
+        TEST_CHECK(dec.is_ok() && dec->frames == frames && dec->channels == 2u);
+        for (usize i = 0u; i < stereo_in.size(); ++i) {
+            TEST_CHECK(near_f64(dec->samples_f64()[i], stereo_in[i], 1e-6));
+        }
+    }
+
+    // (B) Sony Wave64 (.w64) across 8/16/24/32-int and 32/64-float + 8-byte chunk alignment + metadata
+    const u16 w64_depths[] = {8u, 16u, 24u, 32u, 32u, 64u};
+    const bool w64_floats[] = {false, false, false, false, true, true};
+    for (usize idx = 0u; idx < 6u; ++idx) {
+        const u16 bps = w64_depths[idx];
+        const bool flt = w64_floats[idx];
+        auto w64_bytes = encode_w64(view,
+                                    AudioEncodeOptions{
+                                        .bits_per_sample = bps,
+                                        .float_samples = flt,
+                                        .title = "Sony Wave64",
+                                        .artist = "Sonic Foundry",
+                                        .comment = "64-bit GUID container",
+                                    });
+        TEST_CHECK(w64_bytes.is_ok() && (w64_bytes->size() & 7u) == 0u);
+        TEST_CHECK(is_w64(*w64_bytes) && sniff_audio_format(*w64_bytes) == AudioFormat::W64);
+
+        auto wh = read_w64_header(*w64_bytes);
+        TEST_CHECK(wh.is_ok() && wh->info.format == AudioFormat::W64 && wh->info.total_frames == frames);
+        TEST_CHECK(wh->info.metadata.title == "Sony Wave64" && wh->info.metadata.artist == "Sonic Foundry");
+
+        auto ah = read_audio_header(*w64_bytes);
+        TEST_CHECK(ah.is_ok() && ah->info.format == AudioFormat::W64 && ah->is_seekable);
+
+        auto dec = decode_audio(*w64_bytes, AudioDecodeOptions{.layout = ChannelLayout::Planar});
+        TEST_CHECK(dec.is_ok() && dec->frames == frames && dec->channels == 2u);
+        const f64 tol = (bps == 8u) ? 0.02 : ((bps == 16u) ? 1e-4 : 1e-6);
+        for (u64 t = 0ULL; t < frames; ++t) {
+            TEST_CHECK(near_f64(dec->samples_f64()[keel::as<usize>(t)], stereo_in[keel::as<usize>(t * 2ULL)], tol));
+            TEST_CHECK(near_f64(dec->samples_f64()[keel::as<usize>(frames + t)],
+                                stereo_in[keel::as<usize>(t * 2ULL + 1ULL)], tol));
+        }
+
+        auto dec_nat = decode_w64(*w64_bytes, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec_nat.is_ok() && dec_nat->frames == frames);
+    }
+
+    // (C) Apple CAF (.caf): both LE and BE across 8/16/24/32-int and 32/64-float + 'info' metadata + mChunkSize == -1
+    for (bool be : {false, true}) {
+        const u16 caf_depths[] = {8u, 16u, 24u, 32u, 32u, 64u};
+        const bool caf_floats[] = {false, false, false, false, true, true};
+        for (usize idx = 0u; idx < 6u; ++idx) {
+            const u16 bps = caf_depths[idx];
+            const bool flt = caf_floats[idx];
+            auto caf_bytes = encode_caf(view,
+                                        AudioEncodeOptions{
+                                            .bits_per_sample = bps,
+                                            .float_samples = flt,
+                                            .title = "CoreAudio Track",
+                                            .artist = "Apple CAF",
+                                            .comment = "Endian Test",
+                                            .big_endian = be,
+                                        });
+            TEST_CHECK(caf_bytes.is_ok());
+            TEST_CHECK(is_caf(*caf_bytes) && sniff_audio_format(*caf_bytes) == AudioFormat::Caf);
+
+            auto chdr = read_caf_header(*caf_bytes);
+            TEST_CHECK(chdr.is_ok() && chdr->info.format == AudioFormat::Caf && chdr->info.total_frames == frames);
+            TEST_CHECK(chdr->is_float == flt && chdr->is_little_endian == (!be) && !chdr->unknown_data_size);
+            TEST_CHECK(chdr->info.metadata.title == "CoreAudio Track" && chdr->info.metadata.artist == "Apple CAF" &&
+                       chdr->info.metadata.comment == "Endian Test");
+
+            auto dec_f64 = decode_audio(*caf_bytes);
+            TEST_CHECK(dec_f64.is_ok() && dec_f64->frames == frames);
+            const f64 tol = (bps == 8u) ? 0.02 : ((bps == 16u) ? 1e-4 : 1e-6);
+            for (usize i = 0u; i < stereo_in.size(); ++i) {
+                TEST_CHECK(near_f64(dec_f64->samples_f64()[i], stereo_in[i], tol));
+            }
+
+            auto dec_nat = decode_caf(*caf_bytes, AudioDecodeOptions{.native_sample_type = true});
+            TEST_CHECK(dec_nat.is_ok() && dec_nat->frames == frames);
+        }
+    }
+
+    // CAF unknown-size 'data' chunk (mChunkSize == -1 until EOF)
+    {
+        auto caf_unk = encode_caf(view, AudioEncodeOptions{.bits_per_sample = 24u, .big_endian = true});
+        TEST_CHECK(caf_unk.is_ok());
+        // Locate 'data' chunk header and overwrite its 8-byte mChunkSize with -1 (0xFFFFFFFFFFFFFFFF)
+        bool patched = false;
+        for (usize pos = 8u; pos + 16u <= caf_unk->size();) {
+            const u8* p = caf_unk->data() + pos;
+            const u64 csz = (keel::as<u64>(p[4]) << 56) | (keel::as<u64>(p[5]) << 48) | (keel::as<u64>(p[6]) << 40) |
+                            (keel::as<u64>(p[7]) << 32) | (keel::as<u64>(p[8]) << 24) | (keel::as<u64>(p[9]) << 16) |
+                            (keel::as<u64>(p[10]) << 8) | keel::as<u64>(p[11]);
+            if (mem_eq(p, "data", 4)) {
+                for (usize k = 4u; k < 12u; ++k) {
+                    (*caf_unk)[pos + k] = 0xFFu;
+                }
+                patched = true;
+                break;
+            }
+            pos += 12u + keel::as<usize>(csz);
+        }
+        TEST_CHECK(patched);
+        auto chdr = read_caf_header(*caf_unk);
+        TEST_CHECK(chdr.is_ok() && chdr->unknown_data_size && chdr->info.total_frames == frames);
+        auto dec = decode_audio(*caf_unk);
+        TEST_CHECK(dec.is_ok() && dec->frames == frames);
+        for (usize i = 0u; i < stereo_in.size(); ++i) {
+            TEST_CHECK(near_f64(dec->samples_f64()[i], stereo_in[i], 1e-6));
+        }
+    }
+
+    // (D) Headerless RawPCM across all SampleFormats + LE & BE
+    const SampleFormat raw_types[] = {SampleFormat::U8,  SampleFormat::I8,  SampleFormat::I16, SampleFormat::I24,
+                                      SampleFormat::I32, SampleFormat::F32, SampleFormat::F64};
+    for (SampleFormat st : raw_types) {
+        for (bool be : {false, true}) {
+            const RawPcmFormat rfmt{.sample_rate = 96000.0, .channels = 2u, .sample_type = st, .big_endian = be};
+            auto raw_bytes = encode_raw_pcm(view, rfmt);
+            TEST_CHECK(raw_bytes.is_ok() &&
+                       raw_bytes->size() == keel::as<usize>(frames) * 2u * sample_format_bytes(st));
+
+            auto dec_f64 = decode_raw_pcm(*raw_bytes, rfmt);
+            TEST_CHECK(dec_f64.is_ok() && dec_f64->frames == frames && dec_f64->sample_rate == 96000.0);
+            const f64 tol = (st == SampleFormat::U8 || st == SampleFormat::I8)
+                                ? 0.02
+                                : ((st == SampleFormat::I16) ? 1e-4 : 1e-6);
+            for (usize i = 0u; i < stereo_in.size(); ++i) {
+                TEST_CHECK(near_f64(dec_f64->samples_f64()[i], stereo_in[i], tol));
+            }
+
+            auto dec_nat = decode_raw_pcm(*raw_bytes, rfmt,
+                                          AudioDecodeOptions{.start_frame = 10ULL, .end_frame = 50ULL,
+                                                             .native_sample_type = true});
+            TEST_CHECK(dec_nat.is_ok() && dec_nat->frames == 40ULL);
+        }
+    }
+}
+
+// ============================================================================
+// 11. Dithering (None vs Rectangular vs TriangularTpdf) Noise Floor & Spur Test
+// ============================================================================
+void test_dithering_quantization() {
+    // Coherent -80 dBFS sine wave (amplitude 1e-4 -> ~3.28 LSB in 16-bit PCM) over N = 16384 samples
+    constexpr usize kN = 16384u;
+    constexpr usize kFundBin = 37u; // Odd prime -> coprime with 16384, harmonics 3..29 stay well below Nyquist
+    constexpr f64 kAmp = 1e-4;      // -80 dBFS
+
+    Array<f64> low_sine(kN);
+    for (usize n = 0u; n < kN; ++n) {
+        low_sine[n] = kAmp * keel::sin(kTau * keel::as<f64>((kFundBin * n) & (kN - 1u)) / keel::as<f64>(kN));
+    }
+    const AudioView view = AudioView::from_f64(low_sine, kN, 1u, 48000.0);
+
+    auto wav_none = encode_wav(view, AudioEncodeOptions{.bits_per_sample = 16u, .dither = DitherMode::None});
+    auto wav_rpdf = encode_wav(
+        view, AudioEncodeOptions{.bits_per_sample = 16u, .dither = DitherMode::Rectangular, .dither_seed = 12345ULL});
+    auto wav_tpdf = encode_wav(view, AudioEncodeOptions{.bits_per_sample = 16u,
+                                                        .dither = DitherMode::TriangularTpdf,
+                                                        .dither_seed = 12345ULL});
+    auto wav_tpdf_same = encode_wav(view, AudioEncodeOptions{.bits_per_sample = 16u,
+                                                             .dither = DitherMode::TriangularTpdf,
+                                                             .dither_seed = 12345ULL});
+    auto wav_tpdf_diff = encode_wav(view, AudioEncodeOptions{.bits_per_sample = 16u,
+                                                             .dither = DitherMode::TriangularTpdf,
+                                                             .dither_seed = 99999ULL});
+    TEST_CHECK(wav_none.is_ok() && wav_rpdf.is_ok() && wav_tpdf.is_ok());
+    // Deterministic seed check
+    TEST_CHECK(wav_tpdf->as_ref() == wav_tpdf_same->as_ref());
+    TEST_CHECK(wav_tpdf->as_ref() != wav_tpdf_diff->as_ref());
+
+    auto dec_none = decode_wav(*wav_none, AudioDecodeOptions{.native_sample_type = true});
+    auto dec_rpdf = decode_wav(*wav_rpdf, AudioDecodeOptions{.native_sample_type = true});
+    auto dec_tpdf = decode_wav(*wav_tpdf, AudioDecodeOptions{.native_sample_type = true});
+    TEST_CHECK(dec_none.is_ok() && dec_rpdf.is_ok() && dec_tpdf.is_ok());
+
+    auto measure_dft_bin_power = [&](ArrayRef<i16> q, usize bin) -> f64 {
+        f64 re = 0.0;
+        f64 im = 0.0;
+        const f64 scale = 1.0 / 32767.0;
+        for (usize n = 0u; n < kN; ++n) {
+            const f64 x = keel::as<f64>(q[n]) * scale;
+            const f64 ang = kTau * keel::as<f64>((bin * n) & (kN - 1u)) / keel::as<f64>(kN);
+            re += x * keel::cos(ang);
+            im -= x * keel::sin(ang);
+        }
+        const f64 mag = (2.0 / keel::as<f64>(kN)) * keel::hypot(re, im);
+        return mag * mag;
+    };
+
+    // Fundamental at kFundBin must remain accurately at -80 dBFS
+    const f64 fund_tpdf_db = 10.0 * keel::log10(measure_dft_bin_power(dec_tpdf->samples_i16(), kFundBin) + 1e-30);
+    TEST_CHECK(near_f64(fund_tpdf_db, -80.0, 0.5));
+
+    // Measure odd-harmonic distortion spurs (3rd..29th harmonics)
+    f64 max_spur_none_db = -200.0;
+    f64 max_spur_tpdf_db = -200.0;
+    f64 harmonic_power_none = 0.0;
+    f64 harmonic_power_tpdf = 0.0;
+    for (usize h = 3u; h <= 29u; h += 2u) {
+        const usize hbin = h * kFundBin;
+        const f64 p_none = measure_dft_bin_power(dec_none->samples_i16(), hbin);
+        const f64 p_tpdf = measure_dft_bin_power(dec_tpdf->samples_i16(), hbin);
+        harmonic_power_none += p_none;
+        harmonic_power_tpdf += p_tpdf;
+        const f64 db_none = 10.0 * keel::log10(p_none + 1e-30);
+        const f64 db_tpdf = 10.0 * keel::log10(p_tpdf + 1e-30);
+        if (db_none > max_spur_none_db) max_spur_none_db = db_none;
+        if (db_tpdf > max_spur_tpdf_db) max_spur_tpdf_db = db_tpdf;
+    }
+    const f64 thd_none_db = 10.0 * keel::log10(harmonic_power_none + 1e-30);
+    const f64 thd_tpdf_db = 10.0 * keel::log10(harmonic_power_tpdf + 1e-30);
+
+    // Undithered staircase concentrates quantization distortion into odd harmonic spurs;
+    // TPDF eliminates harmonic spurs into flat white noise (> 12 dB peak spur drop and > 15 dB harmonic power drop!)
+    TEST_CHECK(max_spur_none_db > -112.0);
+    TEST_CHECK(max_spur_tpdf_db < max_spur_none_db - 10.0);
+    TEST_CHECK(thd_tpdf_db < thd_none_db - 15.0);
+
+    // Verify theoretical total quantization error variance in LSB^2:
+    // RPDF: E[e^2] = 1/12 + 1/12 = 1/6 (~0.1667 LSB^2)
+    // TPDF: E[e^2] = 1/12 + 1/6  = 1/4 (0.2500 LSB^2)
+    f64 var_rpdf = 0.0;
+    f64 var_tpdf = 0.0;
+    for (usize n = 0u; n < kN; ++n) {
+        const f64 ideal_lsb = low_sine[n] * 32767.0;
+        const f64 e_r = keel::as<f64>(dec_rpdf->samples_i16()[n]) - ideal_lsb;
+        const f64 e_t = keel::as<f64>(dec_tpdf->samples_i16()[n]) - ideal_lsb;
+        var_rpdf += e_r * e_r;
+        var_tpdf += e_t * e_t;
+    }
+    var_rpdf /= keel::as<f64>(kN);
+    var_tpdf /= keel::as<f64>(kN);
+    TEST_CHECK(near_f64(var_rpdf, 1.0 / 6.0, 0.025));
+    TEST_CHECK(near_f64(var_tpdf, 0.25, 0.03));
+
+    // Verify integer-to-integer encoding never injects dither noise (remains 100% bit-exact)
+    auto re_int = encode_wav(dec_tpdf->as_view(),
+                             AudioEncodeOptions{.bits_per_sample = 16u, .dither = DitherMode::TriangularTpdf});
+    auto dec_re_int = decode_wav(*re_int, AudioDecodeOptions{.native_sample_type = true});
+    TEST_CHECK(dec_re_int.is_ok() && dec_re_int->samples_i16() == dec_tpdf->samples_i16());
+}
+
+// ============================================================================
+// 12. Native Lossless FLAC Encoder (Constant, Fixed, LPC, Mid-Side, 8/16/24b, MD5)
+// ============================================================================
+void test_native_flac_encoder() {
+    // Independent RFC 1321 MD5 verifier for checking STREAMINFO bytes [26..42)
+    auto verify_md5_16le = [](ArrayRef<i16> pcm, ByteRef flac_stream) -> bool {
+        if (flac_stream.size() < 42u) return false;
+        static constexpr u32 kK[64] = {
+            0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+            0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+            0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau, 0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+            0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+            0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+            0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+            0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+            0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u, 0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u,
+        };
+        static constexpr i32 kS[64] = {
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        };
+        Array<u8> msg;
+        msg.reserve(pcm.size() * 2u + 72u);
+        for (usize i = 0u; i < pcm.size(); ++i) {
+            const u16 u = keel::as<u16>(pcm[i]);
+            msg.push_back(keel::as<u8>(u & 0xFFu));
+            msg.push_back(keel::as<u8>((u >> 8) & 0xFFu));
+        }
+        const u64 bit_len = keel::as<u64>(msg.size()) * 8ULL;
+        msg.push_back(0x80u);
+        while ((msg.size() & 63u) != 56u) {
+            msg.push_back(0u);
+        }
+        for (u32 b = 0u; b < 8u; ++b) {
+            msg.push_back(keel::as<u8>((bit_len >> (b * 8u)) & 0xFFULL));
+        }
+
+        u32 st[4] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u};
+        for (usize off = 0u; off < msg.size(); off += 64u) {
+            u32 m[16];
+            for (usize i = 0u; i < 16u; ++i) {
+                m[i] = read_le32(msg.data() + off + i * 4u);
+            }
+            u32 a = st[0], b = st[1], c = st[2], d = st[3];
+            for (u32 i = 0u; i < 64u; ++i) {
+                u32 f = 0u, g = 0u;
+                if (i < 16u) { f = (b & c) | ((~b) & d); g = i; }
+                else if (i < 32u) { f = (d & b) | ((~d) & c); g = (5u * i + 1u) & 15u; }
+                else if (i < 48u) { f = b ^ c ^ d; g = (3u * i + 5u) & 15u; }
+                else { f = c ^ (b | (~d)); g = (7u * i) & 15u; }
+                const u32 tmp = d;
+                d = c;
+                c = b;
+                b = b + rotl(a + f + kK[i] + m[g], kS[i]);
+                a = tmp;
+            }
+            st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        }
+        u8 expected[16];
+        write_le32(expected + 0u, st[0]);
+        write_le32(expected + 4u, st[1]);
+        write_le32(expected + 8u, st[2]);
+        write_le32(expected + 12u, st[3]);
+        return mem_eq(expected, flac_stream.data() + 26u, 16u);
+    };
+
+    // (A) Silence / Constant subframe: extreme compression + bit-exact
+    {
+        Array<i16> silence(9000u, i16{42});
+        auto enc = encode_flac(AudioView::from_i16(silence, 9000ULL, 1u, 44100.0),
+                               AudioEncodeOptions{.bits_per_sample = 16u});
+        TEST_CHECK(enc.is_ok() && enc->size() < 120u); // 18 KB PCM -> < 120 bytes!
+        TEST_CHECK(verify_md5_16le(silence, *enc));
+        auto dec = decode_flac(*enc, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec.is_ok() && ArrayRef<i16>(dec->samples_i16()) == silence.as_ref());
+    }
+
+    // (B) White noise: clean Verbatim fallback + bit-exact across odd/even stereo values
+    {
+        constexpr usize kFrames = 5000u;
+        Array<i16> noise(kFrames * 2u);
+        u64 rng = 0x123456789ABCDEF0ULL;
+        for (usize i = 0u; i < noise.size(); ++i) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            noise[i] = keel::as<i16>((rng * 0x2545F4914F6CDD1DULL) >> 48);
+        }
+        auto enc = encode_flac(AudioView::from_i16(noise, kFrames, 2u, 48000.0),
+                               AudioEncodeOptions{.bits_per_sample = 16u});
+        TEST_CHECK(enc.is_ok());
+        TEST_CHECK(verify_md5_16le(noise, *enc));
+        auto dec = decode_flac(*enc, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec.is_ok() && ArrayRef<i16>(dec->samples_i16()) == noise.as_ref());
+    }
+
+    // (C) Correlated stereo speech/formant AR(4) + chirp signal (triggers Mid-Side + LPC + VORBIS_COMMENT)
+    {
+        constexpr usize kFrames = 10000u;
+        Array<i16> stereo(kFrames * 2u);
+        f64 y1 = 0.0, y2 = 0.0, y3 = 0.0, y4 = 0.0;
+        u64 rng = 0xCAFEBABEULL;
+        for (usize t = 0u; t < kFrames; ++t) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            const f64 exc = ((keel::as<f64>(rng >> 40) / 16777216.0) - 0.5) * 400.0;
+            // Resonant 4-pole vocal-tract-like AR filter + swept chirp
+            const f64 chirp = 8000.0 * keel::sin(kTau * (200.0 + 0.08 * keel::as<f64>(t)) * keel::as<f64>(t) / 48000.0);
+            const f64 y = exc + 1.35 * y1 - 0.92 * y2 + 0.42 * y3 - 0.15 * y4;
+            y4 = y3; y3 = y2; y2 = y1; y1 = y;
+            const i32 mid_s = keel::round_i32(keel::fmax(-28000.0, keel::fmin(28000.0, y + chirp)));
+            const i32 side_s = keel::round_i32(120.0 * keel::sin(kTau * 330.0 * keel::as<f64>(t) / 48000.0));
+            stereo[t * 2u + 0u] = keel::as<i16>(mid_s + side_s);
+            stereo[t * 2u + 1u] = keel::as<i16>(mid_s - side_s);
+        }
+
+        const AudioView sv = AudioView::from_i16(stereo, kFrames, 2u, 48000.0);
+        auto enc_l0 = encode_flac(sv, AudioEncodeOptions{.bits_per_sample = 16u, .flac_compression_level = 0u});
+        auto enc_l8 = encode_flac(sv, AudioEncodeOptions{
+                                          .bits_per_sample = 16u,
+                                          .title = "LPC Lossless",
+                                          .artist = "Keel FLAC",
+                                          .comment = "RFC 9639 Encoder",
+                                          .flac_compression_level = 8u,
+                                      });
+        TEST_CHECK(enc_l0.is_ok() && enc_l8.is_ok());
+        // Raw PCM is 40,000 bytes; Mid-Side + LPC compresses below 50% and LPC beats Fixed-only level 0!
+        TEST_CHECK(enc_l8->size() < 20000u && enc_l8->size() < enc_l0->size());
+        TEST_CHECK(verify_md5_16le(stereo, *enc_l8));
+
+        auto fhdr = read_flac_header(*enc_l8);
+        TEST_CHECK(fhdr.is_ok() && fhdr->info.total_frames == kFrames && fhdr->min_frame_size > 0u &&
+                   fhdr->max_frame_size >= fhdr->min_frame_size);
+        TEST_CHECK(fhdr->info.metadata.title == "LPC Lossless" && fhdr->info.metadata.artist == "Keel FLAC" &&
+                   fhdr->info.metadata.comment == "RFC 9639 Encoder");
+
+        auto dec_l0 = decode_flac(*enc_l0, AudioDecodeOptions{.native_sample_type = true});
+        auto dec_l8 = decode_flac(*enc_l8, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec_l0.is_ok() && ArrayRef<i16>(dec_l0->samples_i16()) == stereo.as_ref());
+        TEST_CHECK(dec_l8.is_ok() && ArrayRef<i16>(dec_l8->samples_i16()) == stereo.as_ref());
+    }
+
+    // (D) 8-bit, 24-bit (including wasted LSBs), and 5.1 (6-channel) lossless round-trips
+    {
+        Array<i8> pcm8(1024u);
+        for (usize i = 0u; i < pcm8.size(); ++i) {
+            pcm8[i] = keel::as<i8>(keel::round_i32(100.0 * keel::sin(kTau * keel::as<f64>(i) / 64.0)));
+        }
+        auto enc8 = encode_flac(AudioView::from_i8(pcm8, 1024ULL, 1u, 22050.0),
+                                AudioEncodeOptions{.bits_per_sample = 8u});
+        TEST_CHECK(enc8.is_ok());
+        auto dec8 = decode_flac(*enc8, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec8.is_ok() && ArrayRef<i8>(dec8->samples_i8()) == pcm8.as_ref());
+
+        // 24-bit packed LE with 4 wasted LSBs on 6-channel 5.1 surround
+        constexpr usize kF51 = 600u;
+        Array<i32> expected24(kF51 * 6u);
+        Array<u8> packed24(kF51 * 6u * 3u);
+        for (usize f = 0u; f < kF51; ++f) {
+            for (usize ch = 0u; ch < 6u; ++ch) {
+                const i32 v = keel::round_i32(300000.0 * keel::sin(kTau * keel::as<f64>((ch + 1u) * f) / 120.0)) * 16;
+                expected24[f * 6u + ch] = v;
+                const u32 u = keel::as<u32>(v);
+                const usize p = (f * 6u + ch) * 3u;
+                packed24[p + 0u] = keel::as<u8>(u & 0xFFu);
+                packed24[p + 1u] = keel::as<u8>((u >> 8) & 0xFFu);
+                packed24[p + 2u] = keel::as<u8>((u >> 16) & 0xFFu);
+            }
+        }
+        auto enc24 = encode_flac(AudioView::from_i24(packed24, kF51, 6u, 96000.0),
+                                 AudioEncodeOptions{.bits_per_sample = 24u});
+        TEST_CHECK(enc24.is_ok() && enc24->size() < packed24.size());
+        auto dec24 = decode_flac(*enc24, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec24.is_ok() && dec24->channels == 6u && ArrayRef<i32>(dec24->samples_i32()) == expected24.as_ref());
+    }
+}
+
+// ============================================================================
+// 13. AudioStreamWriter (MemoryWriter, Disk I/O, Multi-Format, >4 GiB RF64 Upgrade)
+// ============================================================================
+class SparseHeaderCaptureWriter final : public ByteWriter {
+public:
+    [[nodiscard]] u64 position() const noexcept override { return m_pos; }
+
+    [[nodiscard]] Error write(ByteRef data) override {
+        if (m_pos < sizeof(m_hdr)) {
+            const usize space = sizeof(m_hdr) - keel::as<usize>(m_pos);
+            const usize n = (data.size() < space) ? data.size() : space;
+            mem_copy(m_hdr + keel::as<usize>(m_pos), data.data(), n);
+        }
+        m_pos += keel::as<u64>(data.size());
+        return Error::ok();
+    }
+
+    [[nodiscard]] bool supports_write_at() const noexcept override { return true; }
+
+    [[nodiscard]] Error write_at(u64 offset, ByteRef data) override {
+        if (offset > m_pos || keel::as<u64>(data.size()) > m_pos - offset) {
+            return Error{ErrorCode::OutOfRange, 0};
+        }
+        if (offset < sizeof(m_hdr)) {
+            const usize space = sizeof(m_hdr) - keel::as<usize>(offset);
+            const usize n = (data.size() < space) ? data.size() : space;
+            mem_copy(m_hdr + keel::as<usize>(offset), data.data(), n);
+        }
+        return Error::ok();
+    }
+
+    [[nodiscard]] ByteRef header_bytes() const noexcept { return ByteRef(m_hdr, sizeof(m_hdr)); }
+
+private:
+    u8 m_hdr[128]{};
+    u64 m_pos = 0ULL;
+};
+
+void test_audio_stream_writer() {
+    // Build 5000 stereo frames in I16, then stream in 4 uneven chunks mixing sample types & layouts!
+    constexpr usize kTotal = 5000u;
+    Array<i16> full_i16(kTotal * 2u);
+    for (usize t = 0u; t < kTotal; ++t) {
+        full_i16[t * 2u + 0u] = keel::as<i16>(keel::round_i32(20000.0 * keel::sin(kTau * keel::as<f64>(t) / 100.0)));
+        full_i16[t * 2u + 1u] = keel::as<i16>(keel::round_i32(15000.0 * keel::cos(kTau * keel::as<f64>(t) / 80.0)));
+    }
+
+    // Chunk 0: 333 frames I16 Interleaved
+    const AudioView c0 = AudioView::from_i16(ArrayRef<i16>(full_i16.data(), 333u * 2u), 333ULL, 2u, 48000.0);
+    // Chunk 1: 4100 frames I16 Planar (crosses 4096-frame FLAC block boundary!)
+    Array<i16> c1_planar(4100u * 2u);
+    for (usize t = 0u; t < 4100u; ++t) {
+        c1_planar[t] = full_i16[(333u + t) * 2u + 0u];
+        c1_planar[4100u + t] = full_i16[(333u + t) * 2u + 1u];
+    }
+    const AudioView c1 = AudioView::from_i16(c1_planar, 4100ULL, 2u, 48000.0, ChannelLayout::Planar);
+    // Chunk 2: 0 frames (no-op safety)
+    const AudioView c2 = AudioView::from_i16(ArrayRef<i16>{}, 0ULL, 2u, 48000.0);
+    // Chunk 3: remaining 567 frames as F64 Interleaved
+    Array<f64> c3_f64(567u * 2u);
+    for (usize i = 0u; i < 567u * 2u; ++i) {
+        c3_f64[i] = keel::as<f64>(full_i16[(4433u * 2u) + i]) / 32767.0;
+    }
+    const AudioView c3 = AudioView::from_f64(c3_f64, 567ULL, 2u, 48000.0);
+
+    // (A) Stream into MemoryWriter across WAV, RF64, BW64, W64, CAF, AIFF, AU, RawPCM, and FLAC
+    const AudioFormat stream_fmts[] = {AudioFormat::Wav,  AudioFormat::Rf64, AudioFormat::Bw64,
+                                       AudioFormat::W64,  AudioFormat::Caf,  AudioFormat::Aiff,
+                                       AudioFormat::Au,   AudioFormat::Flac, AudioFormat::RawPcm};
+    for (AudioFormat fmt : stream_fmts) {
+        Array<u8> mem_out;
+        MemoryWriter mw(mem_out);
+        auto sw_res = AudioStreamWriter::open_writer(mw, fmt, 2u, 48000.0,
+                                                     AudioEncodeOptions{
+                                                         .bits_per_sample = 16u,
+                                                         .title = "StreamTitle",
+                                                         .artist = "StreamArtist",
+                                                         .comment = "StreamComment",
+                                                     });
+        TEST_CHECK(sw_res.is_ok());
+        AudioStreamWriter sw = keel::move(*sw_res);
+        TEST_CHECK(sw.write_frames(c0).is_ok());
+        TEST_CHECK(sw.write_frames(c1).is_ok());
+        TEST_CHECK(sw.write_frames(c2).is_ok());
+        TEST_CHECK(sw.write_frames(c3).is_ok());
+        TEST_CHECK(sw.frames_written() == kTotal);
+        TEST_CHECK(sw.close().is_ok());
+
+        if (fmt == AudioFormat::RawPcm) {
+            auto dec = decode_raw_pcm(mem_out, RawPcmFormat{.sample_rate = 48000.0, .channels = 2u,
+                                                            .sample_type = SampleFormat::I16},
+                                      AudioDecodeOptions{.native_sample_type = true});
+            TEST_CHECK(dec.is_ok() && ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
+        } else {
+            TEST_CHECK(sniff_audio_format(mem_out) == fmt);
+            auto dec = decode_audio(mem_out, AudioDecodeOptions{.native_sample_type = true});
+            TEST_CHECK(dec.is_ok() && dec->frames == kTotal && ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
+            if (fmt != AudioFormat::Au) {
+                TEST_CHECK(dec->metadata.title == "StreamTitle" && dec->metadata.artist == "StreamArtist");
+            }
+            TEST_CHECK(dec->metadata.comment == "StreamComment");
+        }
+    }
+
+    // (B) Stream to disk files via open_file + write_audio (both fast non-atomic and atomic_write = true)
+    auto tmp_dir_res = fs_temp_dir();
+    TEST_CHECK(tmp_dir_res.is_ok());
+    const StringRef exts[] = {".wav", ".rf64", ".bw64", ".w64", ".caf", ".aiff", ".au", ".flac", ".raw"};
+    for (StringRef ext : exts) {
+        String fname("keel_stream_test");
+        fname.append(ext);
+        const String fpath = path_join(*tmp_dir_res, fname.as_ref());
+
+        for (bool atomic : {false, true}) {
+            auto sw_res = AudioStreamWriter::open_file(
+                fpath, AudioFormat::Unknown, 2u, 48000.0,
+                AudioEncodeOptions{.bits_per_sample = 16u, .comment = "DiskStream", .atomic_write = atomic});
+            TEST_CHECK(sw_res.is_ok());
+            TEST_CHECK(sw_res->write_frames(c0).is_ok());
+            TEST_CHECK(sw_res->write_frames(c1).is_ok());
+            TEST_CHECK(sw_res->write_frames(c3).is_ok());
+            TEST_CHECK(sw_res->close().is_ok());
+
+            if (ext == ".raw") {
+                auto raw_file = FileReader::open(fpath);
+                TEST_CHECK(raw_file.is_ok());
+                auto dec = decode_raw_pcm(*raw_file, RawPcmFormat{.sample_rate = 48000.0, .channels = 2u,
+                                                                  .sample_type = SampleFormat::I16},
+                                          AudioDecodeOptions{.native_sample_type = true});
+                TEST_CHECK(dec.is_ok() && ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
+            } else {
+                auto dec = read_audio(fpath, AudioDecodeOptions{.native_sample_type = true});
+                TEST_CHECK(dec.is_ok() && dec->frames == kTotal &&
+                           ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
+            }
+        }
+        (void)fs_remove(fpath);
+    }
+
+    // (C) Automatic > 4 GiB WAV -> RF64 (RIFF->RF64 & JUNK->ds64) streaming header upgrade without payload rewrite!
+    {
+        SparseHeaderCaptureWriter sparse_w;
+        auto sw_res = AudioStreamWriter::open_writer(sparse_w, AudioFormat::Wav, 2u, 48000.0,
+                                                     AudioEncodeOptions{.bits_per_sample = 16u});
+        TEST_CHECK(sw_res.is_ok());
+        // Before >4 GiB close: header starts with "RIFF" and "JUNK"
+        TEST_CHECK(mem_eq(sparse_w.header_bytes().data(), "RIFF", 4) &&
+                   mem_eq(sparse_w.header_bytes().data() + 12u, "JUNK", 4));
+
+        // Stream 4400 x 262,144 stereo I16 frames = 1,153,433,600 frames = 4,613,734,400 bytes (> 4 GiB!)
+        constexpr usize kChunkFrames = 262144u; // 1 MiB chunk
+        Array<i16> big_chunk(kChunkFrames * 2u, i16{0});
+        const AudioView big_view = AudioView::from_i16(big_chunk, kChunkFrames, 2u, 48000.0);
+        for (usize iter = 0u; iter < 4400u; ++iter) {
+            TEST_CHECK(sw_res->write_frames(big_view).is_ok());
+        }
+        const u64 expected_frames = sw_res->frames_written();
+        const u64 expected_data_bytes = expected_frames * 4ULL;
+        TEST_CHECK(expected_data_bytes > 0xFFFFFFFFULL);
+        TEST_CHECK(sw_res->close().is_ok());
+
+        const ByteRef hdr = sparse_w.header_bytes();
+        TEST_CHECK(mem_eq(hdr.data() + 0u, "RF64", 4));
+        TEST_CHECK(read_le32(hdr.data() + 4u) == 0xFFFFFFFFu);
+        TEST_CHECK(mem_eq(hdr.data() + 8u, "WAVE", 4));
+        TEST_CHECK(mem_eq(hdr.data() + 12u, "ds64", 4));
+        TEST_CHECK(read_le32(hdr.data() + 16u) == 28u);
+        TEST_CHECK(read_le64(hdr.data() + 28u) == expected_data_bytes);
+        TEST_CHECK(read_le64(hdr.data() + 36u) == expected_frames);
+        TEST_CHECK(mem_eq(hdr.data() + 72u, "data", 4));
+        TEST_CHECK(read_le32(hdr.data() + 76u) == 0xFFFFFFFFu);
+    }
+}
+
 i32 cli_encode_midi(StringRef out_path) {
     const MidiNote notes[] = {
         MidiNote{.track = 0, .channel = 0, .note_number = 60, .velocity = 100, .start_time_sec = 0.0, .end_time_sec = 0.5},
@@ -1814,6 +2479,10 @@ int main(int argc, char** argv) {
     test_file_io_and_robustness();
     test_spec_completeness();
     test_streaming_and_headers();
+    test_broadcast_and_apple_containers();
+    test_dithering_quantization();
+    test_native_flac_encoder();
+    test_audio_stream_writer();
 
     if (g_tests_failed != 0) {
         keel::eprintln("{} test check(s) FAILED ({} passed)", g_tests_failed, g_tests_passed);

@@ -1,12 +1,33 @@
 #pragma once
 
 #include "keel/audiofile.h"
+#include "keel/bits.h"
 #include "keel/midi.h"
 #include "keel/number.h"
+#include "keel/static_array.h"
 
 #include "keel/math.h"
 
 namespace keel::audiofile::audio_detail {
+
+#if defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM64) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+inline constexpr bool kHostIsLittleEndian = true;
+#else
+inline constexpr bool kHostIsLittleEndian = false;
+#endif
+
+// Sony Wave64 16-byte GUIDs in little-endian file byte order
+inline constexpr u8 kW64GuidRiff[16] = {
+    'r', 'i', 'f', 'f', 0x2Eu, 0x91u, 0xCFu, 0x11u, 0xA5u, 0xD6u, 0x28u, 0xDBu, 0x04u, 0xC1u, 0x00u, 0x00u};
+inline constexpr u8 kW64GuidWave[16] = {
+    'w', 'a', 'v', 'e', 0xF3u, 0xACu, 0xD3u, 0x11u, 0x8Cu, 0xD1u, 0x00u, 0xC0u, 0x4Fu, 0x8Eu, 0xDBu, 0x8Au};
+inline constexpr u8 kW64GuidFmt[16] = {
+    'f', 'm', 't', ' ', 0xF3u, 0xACu, 0xD3u, 0x11u, 0x8Cu, 0xD1u, 0x00u, 0xC0u, 0x4Fu, 0x8Eu, 0xDBu, 0x8Au};
+inline constexpr u8 kW64GuidData[16] = {
+    'd', 'a', 't', 'a', 0xF3u, 0xACu, 0xD3u, 0x11u, 0x8Cu, 0xD1u, 0x00u, 0xC0u, 0x4Fu, 0x8Eu, 0xDBu, 0x8Au};
+inline constexpr u8 kW64GuidList[16] = {
+    'l', 'i', 's', 't', 0x2Fu, 0x91u, 0xCFu, 0x11u, 0xA5u, 0xD6u, 0x28u, 0xDBu, 0x04u, 0xC1u, 0x00u, 0x00u};
 
 [[nodiscard]] inline u16 read_u16_le(const u8* p) noexcept {
     return as<u16>(as<u16>(p[0]) | (as<u16>(p[1]) << 8));
@@ -162,6 +183,113 @@ template <typename ByteBuf> inline void write_f64_be(ByteBuf& buf, f64 d) {
     write_u64_be(buf, u);
 }
 
+inline void put_u16_le(u8* p, u16 v) noexcept { write_le16(p, v); }
+inline void put_u32_le(u8* p, u32 v) noexcept { write_le32(p, v); }
+inline void put_u64_le(u8* p, u64 v) noexcept { write_le64(p, v); }
+inline void put_i24_le(u8* p, i32 v) noexcept {
+    const u32 u = as<u32>(v);
+    p[0] = as<u8>(u & 0xFFu);
+    p[1] = as<u8>((u >> 8) & 0xFFu);
+    p[2] = as<u8>((u >> 16) & 0xFFu);
+}
+inline void put_f32_le(u8* p, f32 f) noexcept {
+    u32 u = 0;
+    mem_copy(&u, &f, sizeof(u32));
+    write_le32(p, u);
+}
+inline void put_f64_le(u8* p, f64 d) noexcept {
+    u64 u = 0;
+    mem_copy(&u, &d, sizeof(u64));
+    write_le64(p, u);
+}
+
+inline void put_u16_be(u8* p, u16 v) noexcept { write_be16(p, v); }
+inline void put_u32_be(u8* p, u32 v) noexcept { write_be32(p, v); }
+inline void put_u64_be(u8* p, u64 v) noexcept { write_be64(p, v); }
+inline void put_i24_be(u8* p, i32 v) noexcept {
+    const u32 u = as<u32>(v);
+    p[0] = as<u8>((u >> 16) & 0xFFu);
+    p[1] = as<u8>((u >> 8) & 0xFFu);
+    p[2] = as<u8>(u & 0xFFu);
+}
+inline void put_f32_be(u8* p, f32 f) noexcept {
+    u32 u = 0;
+    mem_copy(&u, &f, sizeof(u32));
+    write_be32(p, u);
+}
+inline void put_f64_be(u8* p, f64 d) noexcept {
+    u64 u = 0;
+    mem_copy(&u, &d, sizeof(u64));
+    write_be64(p, u);
+}
+
+template <typename ByteBuf> inline void write_extended80_be(ByteBuf& buf, f64 val) {
+    if (!(val > 0.0) || !keel::is_finite(val)) {
+        for (i32 i = 0; i < 10; ++i) {
+            buf.push_back(0u);
+        }
+        return;
+    }
+    i32 exp = 0;
+    const f64 mant = keel::frexp(val, &exp);
+    const u16 biased_exp = as<u16>(exp + 16382);
+    const u64 mant_int = as<u64>(keel::ldexp(mant, 64));
+    write_u16_be(buf, biased_exp);
+    write_u64_be(buf, mant_int);
+}
+
+// Fast deterministic SplitMix64 + Xoshiro256++ PRNG for RPDF and TPDF audio dithering
+class DitherRng {
+public:
+    constexpr explicit DitherRng(u64 seed = 0x9E3779B97F4A7C15ULL) noexcept {
+        u64 z = seed;
+        m_s[0] = splitmix64_next(z);
+        m_s[1] = splitmix64_next(z);
+        m_s[2] = splitmix64_next(z);
+        m_s[3] = splitmix64_next(z);
+    }
+
+    [[nodiscard]] constexpr u64 next_u64() noexcept {
+        const u64 result = rotl(m_s[0] + m_s[3], 23) + m_s[0];
+        const u64 t = m_s[1] << 17;
+        m_s[2] ^= m_s[0];
+        m_s[3] ^= m_s[1];
+        m_s[1] ^= m_s[2];
+        m_s[0] ^= m_s[3];
+        m_s[2] ^= t;
+        m_s[3] = rotl(m_s[3], 45);
+        return result;
+    }
+
+    // Zero-mean uniform RPDF in (-0.5, +0.5) LSB
+    [[nodiscard]] constexpr f64 next_rpdf() noexcept {
+        const u64 u53 = next_u64() >> 11;
+        return (as<f64>(u53) + 0.5) * (1.0 / 9007199254740992.0) - 0.5;
+    }
+
+    // Zero-mean triangular TPDF in (-1.0, +1.0) LSB (sum of two independent uniform random variables)
+    [[nodiscard]] constexpr f64 next_tpdf() noexcept {
+        return next_rpdf() + next_rpdf();
+    }
+
+    [[nodiscard]] constexpr f64 next(DitherMode mode) noexcept {
+        if (mode == DitherMode::TriangularTpdf) return next_tpdf();
+        if (mode == DitherMode::Rectangular) return next_rpdf();
+        return 0.0;
+    }
+
+private:
+    [[nodiscard]] static constexpr u64 splitmix64_next(u64& state) noexcept {
+        state += 0x9E3779B97F4A7C15ULL;
+        u64 z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    u64 m_s[4]{};
+};
+
 // Safe bounded float-to-integer conversions (never trigger UB on Inf/NaN/out-of-range)
 [[nodiscard]] inline u32 safe_f64_to_u32(f64 v) noexcept {
     if (!keel::is_finite(v) || !(v > 0.0)) return 0u;
@@ -255,10 +383,13 @@ struct FrameWindow {
     if (elem_size > 1 && (elem_size & (elem_size - 1u)) == 0u &&
         (reinterpret_cast<usize>(out.data()) & (elem_size - 1u)) != 0u) {
         // Align bump allocators (such as Arena at an unaligned offset) before allocating typed sample storage
-        out = Array<u8>(dst_alloc);
+        {
+            Array<u8> release_unaligned = keel::move(out);
+            (void)release_unaligned;
+        }
         void* pad = dst_alloc->alloc_bytes(elem_size, elem_size);
         dst_alloc->free_bytes(pad, elem_size, elem_size);
-        out = Array<u8>(total_bytes, u8{0}, dst_alloc);
+        return Array<u8>(total_bytes, u8{0}, dst_alloc);
     }
     return out;
 }
@@ -364,7 +495,47 @@ struct FrameWindow {
     return (s > 1.0) ? 1.0 : s;
 }
 
-[[nodiscard]] inline u8 view_sample_u8_pcm(const AudioView& view, usize idx) noexcept {
+[[nodiscard]] inline u8 quantize_u8_f64(f64 s, f64 dither = 0.0) noexcept {
+    const f64 c = clamp_unit(s);
+    const i64 q = keel::round_i64((c + 1.0) * 127.5 + dither);
+    if (q <= 0) return 0u;
+    if (q >= 255) return 255u;
+    return as<u8>(q);
+}
+
+[[nodiscard]] inline i8 quantize_i8_f64(f64 s, f64 dither = 0.0) noexcept {
+    const f64 c = clamp_unit(s);
+    const i64 q = keel::round_i64(c * 127.0 + dither);
+    if (q <= -128) return as<i8>(-128);
+    if (q >= 127) return as<i8>(127);
+    return as<i8>(q);
+}
+
+[[nodiscard]] inline i16 quantize_i16_f64(f64 s, f64 dither = 0.0) noexcept {
+    const f64 c = clamp_unit(s);
+    const i64 q = keel::round_i64(c * 32767.0 + dither);
+    if (q <= -32768) return as<i16>(-32768);
+    if (q >= 32767) return as<i16>(32767);
+    return as<i16>(q);
+}
+
+[[nodiscard]] inline i32 quantize_i24_f64(f64 s, f64 dither = 0.0) noexcept {
+    const f64 c = clamp_unit(s);
+    const i64 q = keel::round_i64(c * 8388607.0 + dither);
+    if (q <= -8388608) return -8388608;
+    if (q >= 8388607) return 8388607;
+    return as<i32>(q);
+}
+
+[[nodiscard]] inline i32 quantize_i32_f64(f64 s, f64 dither = 0.0) noexcept {
+    const f64 c = clamp_unit(s);
+    const i64 q = keel::round_i64(c * 2147483647.0 + dither);
+    if (q <= -2147483648LL) return Limits<i32>::kMin;
+    if (q >= 2147483647LL) return Limits<i32>::kMax;
+    return as<i32>(q);
+}
+
+[[nodiscard]] inline u8 view_sample_u8_pcm(const AudioView& view, usize idx, f64 dither = 0.0) noexcept {
     if (view.sample_type == SampleFormat::U8) {
         return view.data[idx];
     }
@@ -372,48 +543,374 @@ struct FrameWindow {
         const i8 v = as<i8>(view.data[idx]);
         return as<u8>(as<i32>(v) + 128);
     }
-    const f64 s = clamp_unit(view_sample_f64(view, idx));
-    return as<u8>(keel::round_i64((s + 1.0) * 127.5));
+    const bool is_flt = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    return quantize_u8_f64(view_sample_f64(view, idx), is_flt ? dither : 0.0);
 }
 
-[[nodiscard]] inline i8 view_sample_i8_pcm(const AudioView& view, usize idx) noexcept {
+[[nodiscard]] inline i8 view_sample_i8_pcm(const AudioView& view, usize idx, f64 dither = 0.0) noexcept {
     if (view.sample_type == SampleFormat::I8) {
         return as<i8>(view.data[idx]);
     }
     if (view.sample_type == SampleFormat::U8) {
         return as<i8>(as<i32>(view.data[idx]) - 128);
     }
-    const f64 s = clamp_unit(view_sample_f64(view, idx));
-    return as<i8>(keel::round_i64(s * 127.0));
+    const bool is_flt = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    return quantize_i8_f64(view_sample_f64(view, idx), is_flt ? dither : 0.0);
 }
 
-[[nodiscard]] inline i16 view_sample_i16_pcm(const AudioView& view, usize idx) noexcept {
+[[nodiscard]] inline i16 view_sample_i16_pcm(const AudioView& view, usize idx, f64 dither = 0.0) noexcept {
     if (view.sample_type == SampleFormat::I16) {
         i16 v = 0;
         mem_copy(&v, view.data.data() + idx * sizeof(i16), sizeof(i16));
         return v;
     }
-    const f64 s = clamp_unit(view_sample_f64(view, idx));
-    return as<i16>(keel::round_i64(s * 32767.0));
+    const bool is_flt = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    return quantize_i16_f64(view_sample_f64(view, idx), is_flt ? dither : 0.0);
 }
 
-[[nodiscard]] inline i32 view_sample_i24_pcm(const AudioView& view, usize idx) noexcept {
+[[nodiscard]] inline i32 view_sample_i24_pcm(const AudioView& view, usize idx, f64 dither = 0.0) noexcept {
     if (view.sample_type == SampleFormat::I24) {
         return read_i24_le(view.data.data() + idx * 3u);
     }
-    const f64 s = clamp_unit(view_sample_f64(view, idx));
-    return as<i32>(keel::round_i64(s * 8388607.0));
+    const bool is_flt = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    return quantize_i24_f64(view_sample_f64(view, idx), is_flt ? dither : 0.0);
 }
 
-[[nodiscard]] inline i32 view_sample_i32_pcm(const AudioView& view, usize idx) noexcept {
+[[nodiscard]] inline i32 view_sample_i32_pcm(const AudioView& view, usize idx, f64 dither = 0.0) noexcept {
     if (view.sample_type == SampleFormat::I32) {
         i32 v = 0;
         mem_copy(&v, view.data.data() + idx * sizeof(i32), sizeof(i32));
         return v;
     }
-    const f64 s = clamp_unit(view_sample_f64(view, idx));
-    return as<i32>(keel::round_i64(s * 2147483647.0));
+    if (view.sample_type == SampleFormat::I24) {
+        return as<i32>(as<u32>(read_i24_le(view.data.data() + idx * 3u)) << 8);
+    }
+    const bool is_flt = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    return quantize_i32_f64(view_sample_f64(view, idx), is_flt ? dither : 0.0);
 }
+
+// High-speed 64 KiB chunked & 4x loop-unrolled bulk PCM conversion to ByteWriter
+inline constexpr usize kEncodeChunkBytes = 65536u;
+
+inline void store_pcm_sample(u8* dst, SampleFormat target_fmt, bool big_endian, const AudioView& view, usize idx,
+                             f64 dither) noexcept {
+    switch (target_fmt) {
+        case SampleFormat::U8:
+            *dst = view_sample_u8_pcm(view, idx, dither);
+            break;
+        case SampleFormat::I8:
+            *dst = as<u8>(view_sample_i8_pcm(view, idx, dither));
+            break;
+        case SampleFormat::I16: {
+            const u16 u = as<u16>(view_sample_i16_pcm(view, idx, dither));
+            if (big_endian) put_u16_be(dst, u);
+            else put_u16_le(dst, u);
+            break;
+        }
+        case SampleFormat::I24: {
+            const i32 v = view_sample_i24_pcm(view, idx, dither);
+            if (big_endian) put_i24_be(dst, v);
+            else put_i24_le(dst, v);
+            break;
+        }
+        case SampleFormat::I32: {
+            const u32 u = as<u32>(view_sample_i32_pcm(view, idx, dither));
+            if (big_endian) put_u32_be(dst, u);
+            else put_u32_le(dst, u);
+            break;
+        }
+        case SampleFormat::F32: {
+            const f32 f = view_sample_f32(view, idx);
+            if (big_endian) put_f32_be(dst, f);
+            else put_f32_le(dst, f);
+            break;
+        }
+        case SampleFormat::F64: {
+            const f64 d = view_sample_f64(view, idx);
+            if (big_endian) put_f64_be(dst, d);
+            else put_f64_le(dst, d);
+            break;
+        }
+    }
+}
+
+[[nodiscard]] inline Error write_pcm_frames_to_writer(ByteWriter& writer, const AudioView& view,
+                                                      SampleFormat target_fmt, bool big_endian, DitherMode dither_mode,
+                                                      DitherRng& rng) {
+    if (view.frames == 0ULL || view.channels == 0u) return Error::ok();
+    const usize dst_elem = sample_format_bytes(target_fmt);
+    if (dst_elem == 0u) [[unlikely]] return Error{ErrorCode::InvalidArgument, 0};
+
+    const bool src_is_float = (view.sample_type == SampleFormat::F32 || view.sample_type == SampleFormat::F64);
+    const bool dst_is_int = (target_fmt != SampleFormat::F32 && target_fmt != SampleFormat::F64);
+    const DitherMode eff_dither = (src_is_float && dst_is_int) ? dither_mode : DitherMode::None;
+
+    // Zero-conversion fast path for interleaved native little-endian buffers
+    if constexpr (kHostIsLittleEndian) {
+        if (view.layout == ChannelLayout::Interleaved && !big_endian && view.sample_type == target_fmt &&
+            eff_dither == DitherMode::None) {
+            const usize total_bytes = as<usize>(view.frames) * as<usize>(view.channels) * dst_elem;
+            return writer.write(ByteRef(view.data.data(), total_bytes));
+        }
+    } else {
+        if (view.layout == ChannelLayout::Interleaved && big_endian && view.sample_type == target_fmt &&
+            eff_dither == DitherMode::None) {
+            const usize total_bytes = as<usize>(view.frames) * as<usize>(view.channels) * dst_elem;
+            return writer.write(ByteRef(view.data.data(), total_bytes));
+        }
+    }
+
+    alignas(64) u8 chunk_buf[kEncodeChunkBytes];
+
+    // Fast path for contiguous Interleaved input (4x unrolled inner loops)
+    if (view.layout == ChannelLayout::Interleaved) {
+        const usize total_samples = as<usize>(view.frames) * as<usize>(view.channels);
+        const usize chunk_samples_cap = kEncodeChunkBytes / dst_elem;
+        usize pos = 0u;
+
+        while (pos < total_samples) {
+            const usize rem = total_samples - pos;
+            const usize n = (rem < chunk_samples_cap) ? rem : chunk_samples_cap;
+
+            if (view.sample_type == SampleFormat::F64 && target_fmt == SampleFormat::I16 &&
+                eff_dither == DitherMode::None && !big_endian) {
+                const f64* src = reinterpret_cast<const f64*>(view.data.data()) + pos;
+                u8* out = chunk_buf;
+                usize i = 0u;
+                for (; i + 4u <= n; i += 4u, out += 8u) {
+                    put_u16_le(out + 0u, as<u16>(quantize_i16_f64(src[i + 0u])));
+                    put_u16_le(out + 2u, as<u16>(quantize_i16_f64(src[i + 1u])));
+                    put_u16_le(out + 4u, as<u16>(quantize_i16_f64(src[i + 2u])));
+                    put_u16_le(out + 6u, as<u16>(quantize_i16_f64(src[i + 3u])));
+                }
+                for (; i < n; ++i, out += 2u) {
+                    put_u16_le(out, as<u16>(quantize_i16_f64(src[i])));
+                }
+            } else if (view.sample_type == SampleFormat::F32 && target_fmt == SampleFormat::I16 &&
+                       eff_dither == DitherMode::None && !big_endian) {
+                const f32* src = reinterpret_cast<const f32*>(view.data.data()) + pos;
+                u8* out = chunk_buf;
+                usize i = 0u;
+                for (; i + 4u <= n; i += 4u, out += 8u) {
+                    put_u16_le(out + 0u, as<u16>(quantize_i16_f64(as<f64>(src[i + 0u]))));
+                    put_u16_le(out + 2u, as<u16>(quantize_i16_f64(as<f64>(src[i + 1u]))));
+                    put_u16_le(out + 4u, as<u16>(quantize_i16_f64(as<f64>(src[i + 2u]))));
+                    put_u16_le(out + 6u, as<u16>(quantize_i16_f64(as<f64>(src[i + 3u]))));
+                }
+                for (; i < n; ++i, out += 2u) {
+                    put_u16_le(out, as<u16>(quantize_i16_f64(as<f64>(src[i]))));
+                }
+            } else if (view.sample_type == SampleFormat::F64 && target_fmt == SampleFormat::I24 &&
+                       eff_dither == DitherMode::None && !big_endian) {
+                const f64* src = reinterpret_cast<const f64*>(view.data.data()) + pos;
+                u8* out = chunk_buf;
+                usize i = 0u;
+                for (; i + 4u <= n; i += 4u, out += 12u) {
+                    put_i24_le(out + 0u, quantize_i24_f64(src[i + 0u]));
+                    put_i24_le(out + 3u, quantize_i24_f64(src[i + 1u]));
+                    put_i24_le(out + 6u, quantize_i24_f64(src[i + 2u]));
+                    put_i24_le(out + 9u, quantize_i24_f64(src[i + 3u]));
+                }
+                for (; i < n; ++i, out += 3u) {
+                    put_i24_le(out, quantize_i24_f64(src[i]));
+                }
+            } else if (view.sample_type == SampleFormat::F64 && target_fmt == SampleFormat::F32 && !big_endian) {
+                const f64* src = reinterpret_cast<const f64*>(view.data.data()) + pos;
+                const usize n_f32 = keel::min<usize>(n, kEncodeChunkBytes / sizeof(f32));
+                if constexpr (kHostIsLittleEndian) {
+                    f32* dst_f32 = reinterpret_cast<f32*>(chunk_buf);
+                    for (usize i = 0u; i < n_f32; ++i) {
+                        dst_f32[i] = as<f32>(src[i]);
+                    }
+                } else {
+                    u8* out = chunk_buf;
+                    for (usize i = 0u; i < n_f32; ++i, out += 4u) {
+                        put_f32_le(out, as<f32>(src[i]));
+                    }
+                }
+            } else if (view.sample_type == SampleFormat::F32 && target_fmt == SampleFormat::F64 && !big_endian) {
+                const f32* src = reinterpret_cast<const f32*>(view.data.data()) + pos;
+                const usize n_f64 = keel::min<usize>(n, kEncodeChunkBytes / sizeof(f64));
+                if constexpr (kHostIsLittleEndian) {
+                    f64* dst_f64 = reinterpret_cast<f64*>(chunk_buf);
+                    for (usize i = 0u; i < n_f64; ++i) {
+                        dst_f64[i] = as<f64>(src[i]);
+                    }
+                } else {
+                    u8* out = chunk_buf;
+                    for (usize i = 0u; i < n_f64; ++i, out += 8u) {
+                        put_f64_le(out, as<f64>(src[i]));
+                    }
+                }
+            } else {
+                u8* out = chunk_buf;
+                for (usize i = 0u; i < n; ++i, out += dst_elem) {
+                    const f64 d = (eff_dither != DitherMode::None) ? rng.next(eff_dither) : 0.0;
+                    store_pcm_sample(out, target_fmt, big_endian, view, pos + i, d);
+                }
+            }
+
+            KEEL_TRY(writer.write(ByteRef(chunk_buf, n * dst_elem)));
+            pos += n;
+        }
+        return Error::ok();
+    }
+
+    // Planar input -> Interleaved wire output in 64 KiB chunks
+    const usize frame_bytes = as<usize>(view.channels) * dst_elem;
+    const usize chunk_frames_cap = keel::max<usize>(usize{1}, kEncodeChunkBytes / frame_bytes);
+    if (frame_bytes > kEncodeChunkBytes) {
+        // Very high channel count (> 8192 ch): write frame-by-frame via small per-sample chunks
+        for (u64 t = 0ULL; t < view.frames; ++t) {
+            usize buffered = 0u;
+            for (u32 ch = 0u; ch < view.channels; ++ch) {
+                if (buffered + dst_elem > kEncodeChunkBytes) {
+                    KEEL_TRY(writer.write(ByteRef(chunk_buf, buffered)));
+                    buffered = 0u;
+                }
+                const usize idx = as<usize>(ch) * as<usize>(view.frames) + as<usize>(t);
+                const f64 d = (eff_dither != DitherMode::None) ? rng.next(eff_dither) : 0.0;
+                store_pcm_sample(chunk_buf + buffered, target_fmt, big_endian, view, idx, d);
+                buffered += dst_elem;
+            }
+            if (buffered > 0u) {
+                KEEL_TRY(writer.write(ByteRef(chunk_buf, buffered)));
+            }
+        }
+        return Error::ok();
+    }
+
+    u64 frame_pos = 0ULL;
+    const usize total_f = as<usize>(view.frames);
+    while (frame_pos < view.frames) {
+        const u64 rem = view.frames - frame_pos;
+        const usize nf = (rem < as<u64>(chunk_frames_cap)) ? as<usize>(rem) : chunk_frames_cap;
+        const usize f0 = as<usize>(frame_pos);
+        u8* out = chunk_buf;
+
+        if (view.channels == 2u && view.sample_type == SampleFormat::F64 && target_fmt == SampleFormat::I16 &&
+            eff_dither == DitherMode::None && !big_endian) {
+            const f64* ch0 = reinterpret_cast<const f64*>(view.data.data()) + f0;
+            const f64* ch1 = ch0 + total_f;
+            for (usize t = 0u; t < nf; ++t, out += 4u) {
+                put_u16_le(out + 0u, as<u16>(quantize_i16_f64(ch0[t])));
+                put_u16_le(out + 2u, as<u16>(quantize_i16_f64(ch1[t])));
+            }
+        } else {
+            for (usize t = 0u; t < nf; ++t) {
+                for (u32 ch = 0u; ch < view.channels; ++ch, out += dst_elem) {
+                    const usize idx = as<usize>(ch) * total_f + (f0 + t);
+                    const f64 d = (eff_dither != DitherMode::None) ? rng.next(eff_dither) : 0.0;
+                    store_pcm_sample(out, target_fmt, big_endian, view, idx, d);
+                }
+            }
+        }
+
+        KEEL_TRY(writer.write(ByteRef(chunk_buf, nf * frame_bytes)));
+        frame_pos += as<u64>(nf);
+    }
+    return Error::ok();
+}
+
+// Shared RIFF LIST INFO metadata helpers (WAV / RF64 / BW64 / W64)
+template <typename ByteBuf>
+[[nodiscard]] inline ErrorCode build_riff_list_info_payload(const AudioEncodeOptions& opts, ByteBuf& list_info) {
+    if (opts.title.empty() && opts.artist.empty() && opts.comment.empty()) {
+        return ErrorCode::Ok;
+    }
+    auto append_subchunk = [&](const char (&id)[5], StringRef text) -> ErrorCode {
+        if (text.empty()) return ErrorCode::Ok;
+        if (text.size() >= 0xFFFFFFFFu) [[unlikely]] {
+            return ErrorCode::OutOfRange;
+        }
+        write_fourcc(list_info, id);
+        const u32 sz = as<u32>(text.size() + 1u);
+        write_u32_le(list_info, sz);
+        list_info.append(ArrayRef<u8>(reinterpret_cast<const u8*>(text.data()), text.size()));
+        list_info.push_back(0u);
+        if ((sz & 1u) != 0u) {
+            list_info.push_back(0u);
+        }
+        return ErrorCode::Ok;
+    };
+
+    write_fourcc(list_info, "INFO");
+    if (append_subchunk("INAM", opts.title) != ErrorCode::Ok ||
+        append_subchunk("IART", opts.artist) != ErrorCode::Ok ||
+        append_subchunk("ICMT", opts.comment) != ErrorCode::Ok) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    return ErrorCode::Ok;
+}
+
+inline void parse_riff_list_info_bytes(const u8* data, usize len, AudioMetadata& meta, Allocator* alloc) {
+    if (len < 4u || !mem_eq(data, "INFO", 4)) {
+        return;
+    }
+    usize pos = 4u;
+    while (pos + 8u <= len) {
+        const u8* tag = data + pos;
+        const u32 sub_size = read_u32_le(data + pos + 4u);
+        pos += 8u;
+        if (sub_size > len - pos) {
+            break;
+        }
+        if (mem_eq(tag, "INAM", 4)) {
+            meta.title = make_trimmed_string(data + pos, sub_size, alloc);
+        } else if (mem_eq(tag, "IART", 4)) {
+            meta.artist = make_trimmed_string(data + pos, sub_size, alloc);
+        } else if (mem_eq(tag, "ICMT", 4) || mem_eq(tag, "ICRD", 4)) {
+            if (meta.comment.empty() || mem_eq(tag, "ICMT", 4)) {
+                meta.comment = make_trimmed_string(data + pos, sub_size, alloc);
+            }
+        }
+        usize step = as<usize>(sub_size);
+        if ((step & 1u) != 0u && step < len - pos) {
+            ++step;
+        }
+        pos += step;
+    }
+}
+
+[[nodiscard]] inline AudioFormat format_from_extension(StringRef ext) noexcept {
+    if (ext.empty() || ext.equals_ignore_ascii_case(".wav") || ext.equals_ignore_ascii_case(".wave")) {
+        return AudioFormat::Wav;
+    }
+    if (ext.equals_ignore_ascii_case(".rf64")) {
+        return AudioFormat::Rf64;
+    }
+    if (ext.equals_ignore_ascii_case(".bw64")) {
+        return AudioFormat::Bw64;
+    }
+    if (ext.equals_ignore_ascii_case(".w64")) {
+        return AudioFormat::W64;
+    }
+    if (ext.equals_ignore_ascii_case(".caf")) {
+        return AudioFormat::Caf;
+    }
+    if (ext.equals_ignore_ascii_case(".flac")) {
+        return AudioFormat::Flac;
+    }
+    if (ext.equals_ignore_ascii_case(".aiff") || ext.equals_ignore_ascii_case(".aif") ||
+        ext.equals_ignore_ascii_case(".aifc")) {
+        return AudioFormat::Aiff;
+    }
+    if (ext.equals_ignore_ascii_case(".au") || ext.equals_ignore_ascii_case(".snd")) {
+        return AudioFormat::Au;
+    }
+    if (ext.equals_ignore_ascii_case(".raw") || ext.equals_ignore_ascii_case(".pcm")) {
+        return AudioFormat::RawPcm;
+    }
+    return AudioFormat::Unknown;
+}
+
+// Opaque streaming FLAC encoder hooks implemented in src/flac_enc.cpp
+struct FlacStreamEncoder;
+[[nodiscard]] Result<FlacStreamEncoder*> flac_stream_open(ByteWriter& writer, u32 channels, f64 sample_rate,
+                                                          const AudioEncodeOptions& opts, Allocator* alloc);
+[[nodiscard]] Error flac_stream_write(FlacStreamEncoder* enc, const AudioView& chunk);
+[[nodiscard]] Error flac_stream_finish(FlacStreamEncoder* enc) noexcept;
+void flac_stream_destroy(FlacStreamEncoder* enc, Allocator* alloc) noexcept;
 
 inline constexpr usize kStreamDecodeChunkBytes = 1024u * 1024u; // 1 MiB scratch window
 
@@ -514,6 +1011,90 @@ template <typename ProcessFn>
         frame_pos += n;
     }
     return ErrorCode::Ok;
+}
+
+template <typename OutT, typename SampleDecodeFn>
+inline void decode_pcm_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u32 num_channels,
+                                   usize frame_stride, usize bytes_per_sample, ChannelLayout layout, OutT* dst,
+                                   SampleDecodeFn&& decode_sample) noexcept {
+    const usize n = as<usize>(chunk_frames);
+    if (layout == ChannelLayout::Planar) {
+        const usize stride_out = as<usize>(total_frames);
+        const usize base_off = as<usize>(out_off);
+        if (num_channels == 1u) {
+            OutT* d0 = dst + base_off;
+            const u8* p = raw;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                d0[t] = decode_sample(p);
+            }
+        } else if (num_channels == 2u) {
+            OutT* d0 = dst + base_off;
+            OutT* d1 = dst + stride_out + base_off;
+            const u8* p = raw;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                d0[t] = decode_sample(p);
+                d1[t] = decode_sample(p + bytes_per_sample);
+            }
+        } else if (num_channels == 3u) {
+            OutT* d0 = dst + base_off;
+            OutT* d1 = dst + stride_out + base_off;
+            OutT* d2 = dst + 2u * stride_out + base_off;
+            const u8* p = raw;
+            const usize off1 = bytes_per_sample;
+            const usize off2 = 2u * bytes_per_sample;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                d0[t] = decode_sample(p);
+                d1[t] = decode_sample(p + off1);
+                d2[t] = decode_sample(p + off2);
+            }
+        } else if (num_channels <= 8u) {
+            OutT* ch_dst[8]{};
+            for (u32 ch = 0u; ch < num_channels; ++ch) {
+                ch_dst[ch] = dst + as<usize>(ch) * stride_out + base_off;
+            }
+            const u8* p = raw;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                const u8* s = p;
+                for (u32 ch = 0u; ch < num_channels; ++ch, s += bytes_per_sample) {
+                    ch_dst[ch][t] = decode_sample(s);
+                }
+            }
+        } else {
+            const u8* p = raw;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                const u8* s = p;
+                const usize pos = base_off + t;
+                for (u32 ch = 0u; ch < num_channels; ++ch, s += bytes_per_sample) {
+                    dst[as<usize>(ch) * stride_out + pos] = decode_sample(s);
+                }
+            }
+        }
+    } else {
+        OutT* out_p = dst + as<usize>(out_off) * as<usize>(num_channels);
+        if (frame_stride == as<usize>(num_channels) * bytes_per_sample) {
+            const usize total_samples = n * as<usize>(num_channels);
+            const u8* s = raw;
+            usize i = 0u;
+            const usize step4 = 4u * bytes_per_sample;
+            for (; i + 4u <= total_samples; i += 4u, s += step4) {
+                out_p[i + 0u] = decode_sample(s);
+                out_p[i + 1u] = decode_sample(s + bytes_per_sample);
+                out_p[i + 2u] = decode_sample(s + 2u * bytes_per_sample);
+                out_p[i + 3u] = decode_sample(s + 3u * bytes_per_sample);
+            }
+            for (; i < total_samples; ++i, s += bytes_per_sample) {
+                out_p[i] = decode_sample(s);
+            }
+        } else {
+            const u8* p = raw;
+            for (usize t = 0u; t < n; ++t, p += frame_stride) {
+                const u8* s = p;
+                for (u32 ch = 0u; ch < num_channels; ++ch, s += bytes_per_sample) {
+                    *out_p++ = decode_sample(s);
+                }
+            }
+        }
+    }
 }
 
 } // namespace keel::audiofile::audio_detail

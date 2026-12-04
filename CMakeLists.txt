@@ -20,7 +20,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        befcdeb5e42861791535c3a22948cf14f3b50241
+        GIT_TAG        c9930aa5887865c84c64091fdee76207a967f14b
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -28,11 +28,16 @@ endif()
 add_library(keel_audiofile STATIC
     src/audio.cpp
     src/wav.cpp
+    src/w64.cpp
+    src/caf.cpp
+    src/raw_pcm.cpp
     src/flac.cpp
+    src/flac_enc.cpp
     src/mp3.cpp
     src/aiff.cpp
     src/au.cpp
     src/midi.cpp
+    src/stream_writer.cpp
 )
 add_library(keel::audiofile ALIAS keel_audiofile)
 

@@ -274,34 +274,6 @@ struct ParsedComm {
     return SampleFormat::F64;
 }
 
-template <typename OutT, typename SampleDecodeFn>
-inline void decode_chunk_typed(const u8* raw, u64 chunk_frames, u64 out_off, u64 total_frames, u16 num_channels,
-                               usize frame_stride, usize bytes_per_sample, ChannelLayout layout, OutT* dst,
-                               SampleDecodeFn&& decode_sample) noexcept {
-    const usize n = as<usize>(chunk_frames);
-    if (layout == ChannelLayout::Planar) {
-        const usize stride_out = as<usize>(total_frames);
-        const usize base_off = as<usize>(out_off);
-        const u8* p = raw;
-        for (usize t = 0; t < n; ++t, p += frame_stride) {
-            const u8* s = p;
-            const usize pos = base_off + t;
-            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                dst[as<usize>(ch) * stride_out + pos] = decode_sample(s);
-            }
-        }
-    } else {
-        OutT* out_p = dst + as<usize>(out_off) * as<usize>(num_channels);
-        const u8* p = raw;
-        for (usize t = 0; t < n; ++t, p += frame_stride) {
-            const u8* s = p;
-            for (u16 ch = 0; ch < num_channels; ++ch, s += bytes_per_sample) {
-                *out_p++ = decode_sample(s);
-            }
-        }
-    }
-}
-
 } // namespace aiff_detail
 } // namespace
 
@@ -340,7 +312,7 @@ Result<AiffHeader> read_aiff_header(const ByteReader& reader, const AudioHeaderO
     out.info.bits_per_sample = comm.bits_per_sample;
     out.info.total_frames = comm.num_frames;
     out.info.duration_sec = as<f64>(comm.num_frames) / comm.sample_rate;
-    if (out.info.duration_sec > 0.0 && file_len > 0ULL) {
+    if (out.info.duration_sec > 0.0) {
         out.info.bit_rate_kbps =
             audio_detail::safe_f64_to_u32((as<f64>(file_len) * 8.0) / (out.info.duration_sec * 1000.0));
     }
@@ -443,7 +415,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, block_align, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, bps_bytes, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, bps_bytes, layout, dst,
                                                     fn);
                 });
         };
@@ -493,7 +465,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, 1u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, 1u, layout, dst,
                                                 [](const u8* s) noexcept { return *s; });
             });
     } else if (out_type == SampleFormat::I8) {
@@ -501,7 +473,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, 1u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, 1u, layout, dst,
                                                 [](const u8* s) noexcept { return as<i8>(*s); });
             });
     } else if (out_type == SampleFormat::I16) {
@@ -510,7 +482,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, block_align, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, elem_bytes, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, elem_bytes, layout, dst,
                                                     fn);
                 });
         };
@@ -529,7 +501,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
             stream_ec = audio_detail::stream_raw_frames(
                 reader, start_byte, nframes, block_align, scratch.allocator(),
                 [&](const u8* raw, u64 cf, u64 off) noexcept {
-                    aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, bps_bytes, layout, dst,
+                    audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, bps_bytes, layout, dst,
                                                     fn);
                 });
         };
@@ -551,7 +523,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, 4u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, 4u, layout, dst,
                                                 [](const u8* s) noexcept { return audio_detail::read_f32_be(s); });
             });
     } else {
@@ -559,7 +531,7 @@ Result<AudioDecodeInfo> decode_aiff_into(const ByteReader& reader, const AiffHea
         stream_ec = audio_detail::stream_raw_frames(
             reader, start_byte, nframes, block_align, scratch.allocator(),
             [&](const u8* raw, u64 cf, u64 off) noexcept {
-                aiff_detail::decode_chunk_typed(raw, cf, off, nframes, nch, block_align, 8u, layout, dst,
+                audio_detail::decode_pcm_chunk_typed(raw, cf, off, nframes, nch, block_align, 8u, layout, dst,
                                                 [](const u8* s) noexcept { return audio_detail::read_f64_be(s); });
             });
     }
@@ -675,25 +647,16 @@ Result<Array<u8>> encode_aiff(const AudioView& view, const AudioEncodeOptions& o
     audio_detail::write_u32_be(out, 0u); // offset
     audio_detail::write_u32_be(out, 0u); // blockSize
 
-    for (u64 t = 0; t < view.frames; ++t) {
-        for (u32 ch = 0; ch < view.channels; ++ch) {
-            const usize idx = audio_detail::sample_index(t, ch, view.frames, view.channels, view.layout);
-            if (use_float) {
-                if (bps == 32u) {
-                    audio_detail::write_f32_be(out, audio_detail::view_sample_f32(view, idx));
-                } else {
-                    audio_detail::write_f64_be(out, audio_detail::view_sample_f64(view, idx));
-                }
-            } else if (bps == 8u) {
-                out.push_back(as<u8>(audio_detail::view_sample_i8_pcm(view, idx)));
-            } else if (bps == 16u) {
-                audio_detail::write_u16_be(out, as<u16>(audio_detail::view_sample_i16_pcm(view, idx)));
-            } else if (bps == 24u) {
-                audio_detail::write_i24_be(out, audio_detail::view_sample_i24_pcm(view, idx));
-            } else {
-                audio_detail::write_u32_be(out, as<u32>(audio_detail::view_sample_i32_pcm(view, idx)));
-            }
-        }
+    const SampleFormat target_fmt =
+        use_float ? ((bps == 32u) ? SampleFormat::F32 : SampleFormat::F64)
+                  : ((bps == 8u) ? SampleFormat::I8
+                                 : ((bps == 16u) ? SampleFormat::I16
+                                                 : ((bps == 24u) ? SampleFormat::I24 : SampleFormat::I32)));
+    MemoryWriter mw(out);
+    audio_detail::DitherRng rng(opts.dither_seed);
+    const Error werr = audio_detail::write_pcm_frames_to_writer(mw, view, target_fmt, true, opts.dither, rng);
+    if (werr.is_err()) [[unlikely]] {
+        return werr.code;
     }
     if ((ssnd_size & 1u) != 0u) {
         out.push_back(0u);

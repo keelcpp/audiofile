@@ -1456,10 +1456,9 @@ void mp3d_dct_ii(f32* grbuf, i32 n) noexcept {
         0.58293498f, 1.06067765f, 0.83934963f, 0.62250412f, 1.72244716f, 0.74453628f, 0.67480832f, 5.10114861f,
     };
     for (i32 k = 0; k < n; ++k) {
-        f32 t[4][8];
+        f32 t[4][8]{};
         f32* y = grbuf + k;
-        f32* x = t[0];
-        for (i32 i = 0; i < 8; ++i, ++x) {
+        for (i32 i = 0; i < 8; ++i) {
             const f32 x0 = y[i * 18];
             const f32 x1 = y[(15 - i) * 18];
             const f32 x2 = y[(16 + i) * 18];
@@ -1468,13 +1467,13 @@ void mp3d_dct_ii(f32* grbuf, i32 n) noexcept {
             const f32 t1 = x1 + x2;
             const f32 t2 = (x1 - x2) * kSec[3 * i + 0];
             const f32 t3 = (x0 - x3) * kSec[3 * i + 1];
-            x[0] = t0 + t1;
-            x[8] = (t0 - t1) * kSec[3 * i + 2];
-            x[16] = t3 + t2;
-            x[24] = (t3 - t2) * kSec[3 * i + 2];
+            t[0][i] = t0 + t1;
+            t[1][i] = (t0 - t1) * kSec[3 * i + 2];
+            t[2][i] = t3 + t2;
+            t[3][i] = (t3 - t2) * kSec[3 * i + 2];
         }
-        x = t[0];
-        for (i32 i = 0; i < 4; ++i, x += 8) {
+        for (i32 row = 0; row < 4; ++row) {
+            f32* x = t[row];
             f32 x0 = x[0], x1 = x[1], x2 = x[2], x3 = x[3], x4 = x[4], x5 = x[5], x6 = x[6], x7 = x[7];
             f32 xt = x0 - x7;
             x0 += x7;
@@ -1693,8 +1692,8 @@ struct L12SubbandAlloc {
     const i32 stereo_bands =
         (mode == 3) ? 0 : ((mode == 1) ? ((as<i32>(hdr.mode_extension) << 2) + 4) : 32);
 
-    const L12SubbandAlloc* alloc = kAllocL1;
-    i32 nbands = 32;
+    const L12SubbandAlloc* alloc = nullptr;
+    i32 nbands = 0;
     if (hdr.layer == 3u) {
         alloc = kAllocL1;
         nbands = 32;

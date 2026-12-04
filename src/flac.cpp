@@ -468,7 +468,7 @@ Result<FlacHeader> read_flac_header(const ByteReader& reader, const AudioHeaderO
     out.info.bits_per_sample = as<u16>(bits_per_sample);
     out.info.total_frames = total_frames;
     out.info.duration_sec = as<f64>(total_frames) / out.info.sample_rate;
-    if (out.info.duration_sec > 0.0 && file_len > 0ULL) {
+    if (out.info.duration_sec > 0.0) {
         out.info.bit_rate_kbps =
             audio_detail::safe_f64_to_u32((as<f64>(file_len) * 8.0) / (out.info.duration_sec * 1000.0));
     }
@@ -595,7 +595,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
         u32 block_size = 0u;
         if (block_size_code == 1u) {
             block_size = 192u;
-        } else if (block_size_code >= 2u && block_size_code <= 5u) {
+        } else if (block_size_code <= 5u) {
             block_size = 576u << (block_size_code - 2u);
         } else if (block_size_code == 6u) {
             block_size = br.read_bits(8u) + 1u;
