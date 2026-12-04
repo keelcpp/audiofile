@@ -2,6 +2,12 @@
 
 Lightweight C++20 audio & MIDI container codecs built on [`keelcpp/keel`](https://github.com/keelcpp/keel) under the `0BSD` license.
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Features
 
 - **Audio Formats:** RIFF/WAVE (`WAV`: 8/16/24/32-bit PCM, 32/64-bit IEEE float, Mu-law, A-law, `WAVE_FORMAT_EXTENSIBLE`), `FLAC` (lossless Constant/Verbatim/Fixed/Adaptive LPC, Mid-Side/Left-Side/Right-Side stereo, 1–8 channels, RFC 9639 CRC-8/CRC-16 verification, Vorbis comments), MPEG-1/2/2.5 Layer I/II/III (`MP3`/`MP2`/`MP1`: full ISO/IEC 11172-3 & 13818-3 decoder with bit reservoir, all 32 Huffman tables, MS & intensity stereo, long/short/mixed IMDCT, 32-band polyphase synthesis, free-format bitrates, ID3v1/v2, Xing/Info/VBRI & LAME/Lavc gapless trimming), `AIFF` / `AIFF-C`, and Sun/NeXT `AU` / `SND`.
