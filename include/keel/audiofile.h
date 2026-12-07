@@ -303,6 +303,7 @@ struct AudioDecodeOptions {
     u64 start_frame = 0;               // 0-based inclusive
     u64 end_frame = Limits<u64>::kMax; // 0-based exclusive, kMax = end of stream
     bool native_sample_type = false;   // false => normalized [-1, 1] F64; true => preserve native sample type
+    bool widen_subword_pcm = false;    // true (with native_sample_type) => MSB-align I8 -> I16 and I24 -> I32
     bool read_metadata = true;         // false => skip optional metadata when decoding
     ChannelLayout layout = ChannelLayout::Interleaved;
     u64 max_frames = kDefaultMaxAudioFrames;

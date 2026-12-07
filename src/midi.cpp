@@ -587,6 +587,68 @@ Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions&
     return out;
 }
 
+ErrorCode midi_notes_to_matrix(ArrayRef<MidiNote> notes, MutMatRef<f64> out, u16 index_base) noexcept {
+    const usize n = notes.size();
+    if (n == 0u) {
+        return (out.rows() == 0u) ? ErrorCode::Ok : ErrorCode::InvalidArgument;
+    }
+    if (out.empty() || out.rows() != n || out.cols() < 6u) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    f64* d = out.data();
+    const f64 base = as<f64>(index_base);
+    for (usize i = 0u; i < n; ++i) {
+        d[0u * n + i] = as<f64>(notes[i].track) + base;
+        d[1u * n + i] = as<f64>(notes[i].channel) + base;
+        d[2u * n + i] = as<f64>(notes[i].note_number);
+        d[3u * n + i] = as<f64>(notes[i].velocity);
+        d[4u * n + i] = notes[i].start_time_sec;
+        d[5u * n + i] = notes[i].end_time_sec;
+    }
+    return ErrorCode::Ok;
+}
+
+Result<Array<MidiNote>> midi_notes_from_matrix(MatRef<f64> table, u16 index_base, Allocator* alloc) {
+    const usize n = table.rows();
+    const usize cols = table.cols();
+    if (n == 0u || cols < 5u || table.empty()) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<MidiNote> notes(alloc ? alloc : default_allocator());
+    notes.resize(n);
+    const f64* d = table.data();
+    const f64 base = as<f64>(index_base);
+    for (usize i = 0u; i < n; ++i) {
+        const f64 raw_trk = d[0u * n + i];
+        const f64 raw_ch = d[1u * n + i];
+        const f64 raw_num = d[2u * n + i];
+        const f64 raw_vel = d[3u * n + i];
+        const f64 raw_st = d[4u * n + i];
+        const f64 raw_en = (cols >= 6u) ? d[5u * n + i] : (raw_st + 0.5);
+        if (!keel::is_finite(raw_trk) || !keel::is_finite(raw_ch) || !keel::is_finite(raw_num) ||
+            !keel::is_finite(raw_vel) || !keel::is_finite(raw_st) || !keel::is_finite(raw_en)) [[unlikely]] {
+            return ErrorCode::InvalidArgument;
+        }
+        MidiNote kn;
+        kn.track = as<u16>(keel::clamp(keel::trunc(raw_trk) - base, 0.0, 65535.0));
+        kn.channel = as<u8>(keel::clamp(keel::trunc(raw_ch) - base, 0.0, 15.0));
+        kn.note_number = as<u8>(keel::clamp(keel::trunc(raw_num), 0.0, 127.0));
+        kn.velocity = as<u8>(keel::clamp(keel::trunc(raw_vel), 0.0, 127.0));
+        kn.start_time_sec = keel::max(0.0, raw_st);
+        kn.end_time_sec = (cols >= 6u) ? keel::max(kn.start_time_sec, raw_en) : (kn.start_time_sec + 0.5);
+        kn.duration_sec = kn.end_time_sec - kn.start_time_sec;
+        notes[i] = kn;
+    }
+    return notes;
+}
+
+Result<Array<u8>> encode_midi_matrix(MatRef<f64> table, const MidiEncodeOptions& opts, u16 index_base,
+                                     Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(Array<MidiNote> notes, midi_notes_from_matrix(table, index_base, scratch.allocator()));
+    return encode_midi(notes.as_ref(), opts, alloc);
+}
+
 Result<MidiHeader> read_midi_header_file(StringRef path) noexcept {
     if (path.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;

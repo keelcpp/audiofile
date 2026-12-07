@@ -2433,6 +2433,106 @@ i32 cli_fuzz_dir(StringRef dir_path) {
     return 0;
 }
 
+void test_midi_matrix_and_subword_widen() {
+    // 1. 6-column MIDI table roundtrip (1-based tracks and channels)
+    f64 tbl_buf[12]{
+        1.0, 2.0,   // Track (1-based)
+        1.0, 3.0,   // Channel (1-based)
+        60.0, 67.0, // Note
+        90.0, 100.0,// Velocity
+        0.0, 0.25,  // Start
+        0.5, 0.75   // End
+    };
+    MatRef<f64> tbl(ArrayRef<f64>(tbl_buf, 12u), 2u, 6u);
+    MidiEncodeOptions mopts{};
+    mopts.ticks_per_quarter_note = 480u;
+    mopts.tempo_bpm = 120.0;
+    auto enc_midi = encode_midi_matrix(tbl, mopts, 1u);
+    TEST_CHECK(enc_midi.is_ok());
+    if (enc_midi.is_ok()) {
+        auto dec_notes = decode_midi(enc_midi.value().as_ref());
+        TEST_CHECK(dec_notes.is_ok() && dec_notes.value().size() == 2u);
+        if (dec_notes.is_ok() && dec_notes.value().size() == 2u) {
+            f64 out_buf[12]{};
+            MutMatRef<f64> out_mat(MutArrayRef<f64>(out_buf, 12u), 2u, 6u);
+            TEST_CHECK(midi_notes_to_matrix(dec_notes.value().as_ref(), out_mat, 1u) == ErrorCode::Ok);
+            TEST_CHECK(out_buf[2] == 1.0 && out_buf[3] == 3.0);
+            TEST_CHECK(out_buf[4] == 60.0 && out_buf[5] == 67.0);
+            TEST_CHECK(near_f64(out_buf[10], 0.5, 1e-3));
+            TEST_CHECK(near_f64(out_buf[11], 0.75, 1e-3));
+        }
+    }
+
+    // 2. 5-column MIDI table (default duration 0.5s) and NaN rejection
+    f64 tbl5_buf[5]{1.0, 1.0, 64.0, 80.0, 0.0};
+    MatRef<f64> tbl5(ArrayRef<f64>(tbl5_buf, 5u), 1u, 5u);
+    auto enc5 = encode_midi_matrix(tbl5, mopts, 1u);
+    TEST_CHECK(enc5.is_ok());
+    if (enc5.is_ok()) {
+        auto dec5 = decode_midi(enc5.value().as_ref());
+        TEST_CHECK(dec5.is_ok() && dec5.value().size() == 1u);
+        if (dec5.is_ok() && dec5.value().size() == 1u) {
+            TEST_CHECK(near_f64(dec5.value()[0].end_time_sec, 0.5, 1e-3));
+        }
+    }
+    tbl5_buf[2] = Limits<f64>::quiet_nan();
+    TEST_CHECK(midi_notes_from_matrix(tbl5, 1u).is_err());
+
+    // 3. Subword PCM MSB widening: I8 (AU) -> I16 and I24 (WAV) -> I32
+    f64 pcm_f64[2]{0.5, -0.5};
+    AudioView view8{16000.0, 1u, 2u, SampleFormat::F64, ChannelLayout::Planar,
+                    ByteRef(reinterpret_cast<const u8*>(pcm_f64), sizeof(pcm_f64))};
+    AudioEncodeOptions au_opts{};
+    au_opts.bits_per_sample = 8u;
+    auto au_bytes = encode_au(view8, au_opts);
+    TEST_CHECK(au_bytes.is_ok());
+    if (au_bytes.is_ok()) {
+        AudioDecodeOptions dec_opts{};
+        dec_opts.native_sample_type = true;
+        dec_opts.widen_subword_pcm = true;
+        i16 out_i16[2]{};
+        SampleFormat got_fmt = SampleFormat::F64;
+        auto di = decode_audio_into(au_bytes.value().as_ref(), dec_opts,
+            AudioOutputAllocFn([&](u64 frames, u32 ch, SampleFormat st) -> Result<MutByteRef> {
+                got_fmt = st;
+                TEST_CHECK(frames == 2u && ch == 1u && st == SampleFormat::I16);
+                return MutByteRef(reinterpret_cast<u8*>(out_i16), sizeof(out_i16));
+            }));
+        TEST_CHECK(di.is_ok());
+        if (di.is_ok()) {
+            TEST_CHECK(di.value().sample_type == SampleFormat::I16);
+            TEST_CHECK(got_fmt == SampleFormat::I16);
+            TEST_CHECK((out_i16[0] & 0xFF) == 0 && (out_i16[1] & 0xFF) == 0);
+            TEST_CHECK(out_i16[0] > 0 && out_i16[1] < 0);
+        }
+    }
+
+    AudioEncodeOptions wav24_opts{};
+    wav24_opts.bits_per_sample = 24u;
+    auto wav24_bytes = encode_wav(view8, wav24_opts);
+    TEST_CHECK(wav24_bytes.is_ok());
+    if (wav24_bytes.is_ok()) {
+        AudioDecodeOptions dec_opts{};
+        dec_opts.native_sample_type = true;
+        dec_opts.widen_subword_pcm = true;
+        i32 out_i32[2]{};
+        SampleFormat got_fmt = SampleFormat::F64;
+        auto di = decode_audio_into(wav24_bytes.value().as_ref(), dec_opts,
+            AudioOutputAllocFn([&](u64 frames, u32 ch, SampleFormat st) -> Result<MutByteRef> {
+                got_fmt = st;
+                TEST_CHECK(frames == 2u && ch == 1u && st == SampleFormat::I32);
+                return MutByteRef(reinterpret_cast<u8*>(out_i32), sizeof(out_i32));
+            }));
+        TEST_CHECK(di.is_ok());
+        if (di.is_ok()) {
+            TEST_CHECK(di.value().sample_type == SampleFormat::I32);
+            TEST_CHECK(got_fmt == SampleFormat::I32);
+            TEST_CHECK((out_i32[0] & 0xFF) == 0 && (out_i32[1] & 0xFF) == 0);
+            TEST_CHECK(out_i32[0] > 0 && out_i32[1] < 0);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2483,6 +2583,7 @@ int main(int argc, char** argv) {
     test_dithering_quantization();
     test_native_flac_encoder();
     test_audio_stream_writer();
+    test_midi_matrix_and_subword_widen();
 
     if (g_tests_failed != 0) {
         keel::eprintln("{} test check(s) FAILED ({} passed)", g_tests_failed, g_tests_passed);

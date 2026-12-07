@@ -2,6 +2,7 @@
 
 #include "keel/array.h"
 #include "keel/io.h"
+#include "keel/md_ref.h"
 #include "keel/result.h"
 #include "keel/string.h"
 
@@ -52,6 +53,14 @@ struct MidiEncodeOptions {
 [[nodiscard]] Result<Array<MidiNote>> decode_midi(const ByteReader& reader, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> encode_midi(ArrayRef<MidiNote> notes, const MidiEncodeOptions& opts = {},
                                             Allocator* alloc = nullptr);
+
+// Column-major N x 6 table [track, channel, note, velocity, start_sec, end_sec] marshalling.
+[[nodiscard]] ErrorCode midi_notes_to_matrix(ArrayRef<MidiNote> notes, MutMatRef<f64> out,
+                                             u16 index_base = 1u) noexcept;
+[[nodiscard]] Result<Array<MidiNote>> midi_notes_from_matrix(MatRef<f64> table, u16 index_base = 1u,
+                                                             Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> encode_midi_matrix(MatRef<f64> table, const MidiEncodeOptions& opts = {},
+                                                   u16 index_base = 1u, Allocator* alloc = nullptr);
 
 [[nodiscard]] inline bool is_midi(ByteRef bytes) noexcept { return is_midi(MemoryReader(bytes)); }
 [[nodiscard]] inline Result<MidiHeader> read_midi_header(ByteRef bytes) noexcept {
