@@ -590,7 +590,7 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
             return ErrorCode::InvalidData;
         }
 
-        (void)br.read_utf8_coded();
+        keel::discard(br.read_utf8_coded());
 
         u32 block_size = 0u;
         if (block_size_code == 1u) {
@@ -606,9 +606,9 @@ Result<AudioDecodeInfo> decode_flac_into(const ByteReader& reader, const FlacHea
         }
 
         if (sample_rate_code == 12u) {
-            (void)br.read_bits(8u);
+            keel::discard(br.read_bits(8u));
         } else if (sample_rate_code == 13u || sample_rate_code == 14u) {
-            (void)br.read_bits(16u);
+            keel::discard(br.read_bits(16u));
         }
 
         const u8 calc_crc8 = br.crc8();

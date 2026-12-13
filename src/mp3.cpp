@@ -1851,7 +1851,7 @@ void l12_apply_scf_384(const L12ScaleInfo& sci, const f32* scf, f32* dst) noexce
     BitStream bs_frame{};
     bs_init(bs_frame, frame_ptr + 4, as<i32>(hdr.frame_size) - 4);
     if (hdr.error_protection) {
-        (void)bs_get_bits(bs_frame, 16);
+        keel::discard(bs_get_bits(bs_frame, 16));
     }
 
     L12ScaleInfo sci{};
@@ -1891,7 +1891,7 @@ void l12_apply_scf_384(const L12ScaleInfo& sci, const f32* scf, f32* dst) noexce
     BitStream bs_frame{};
     bs_init(bs_frame, frame_ptr + 4, as<i32>(hdr.frame_size) - 4);
     if (hdr_is_crc(frame_ptr)) {
-        (void)bs_get_bits(bs_frame, 16);
+        keel::discard(bs_get_bits(bs_frame, 16));
     }
 
     const i32 main_data_begin = l3_read_side_info(bs_frame, scratch.gr_info, frame_ptr);

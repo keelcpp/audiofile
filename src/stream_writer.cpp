@@ -166,7 +166,7 @@ struct AudioStreamWriter::Impl {
 
 AudioStreamWriter::~AudioStreamWriter() noexcept {
     if (m_impl) {
-        (void)close();
+        keel::discard(close());
         Allocator* a = m_alloc ? m_alloc : default_allocator();
         m_impl->~Impl();
         a->free_bytes(m_impl, sizeof(Impl), alignof(Impl));
@@ -184,7 +184,7 @@ AudioStreamWriter::AudioStreamWriter(AudioStreamWriter&& other) noexcept
 AudioStreamWriter& AudioStreamWriter::operator=(AudioStreamWriter&& other) noexcept {
     if (this != &other) {
         if (m_impl) {
-            (void)close();
+            keel::discard(close());
             Allocator* a = m_alloc ? m_alloc : default_allocator();
             m_impl->~Impl();
             a->free_bytes(m_impl, sizeof(Impl), alignof(Impl));
@@ -512,9 +512,9 @@ Result<AudioStreamWriter> AudioStreamWriter::open_file(StringRef path, AudioForm
 
     const Error herr = impl->init_header(opts);
     if (herr.is_err()) [[unlikely]] {
-        (void)impl->owned_file.close();
+        keel::discard(impl->owned_file.close());
         if (impl->atomic_write && !impl->temp_path.empty()) {
-            (void)fs_remove(impl->temp_path.as_ref());
+            keel::discard(fs_remove(impl->temp_path.as_ref()));
         }
         impl->~Impl();
         dst_alloc->free_bytes(impl, sizeof(Impl), alignof(Impl));
@@ -763,7 +763,7 @@ Error AudioStreamWriter::close() noexcept {
                 first_err = fs_rename(m_impl->temp_path.as_ref(), m_impl->final_path.as_ref());
             }
             if (first_err.is_err()) {
-                (void)fs_remove(m_impl->temp_path.as_ref());
+                keel::discard(fs_remove(m_impl->temp_path.as_ref()));
             }
             return first_err;
         }

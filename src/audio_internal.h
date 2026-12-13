@@ -385,7 +385,7 @@ struct FrameWindow {
         // Align bump allocators (such as Arena at an unaligned offset) before allocating typed sample storage
         {
             Array<u8> release_unaligned = keel::move(out);
-            (void)release_unaligned;
+            keel::unused(release_unaligned);
         }
         void* pad = dst_alloc->alloc_bytes(elem_size, elem_size);
         dst_alloc->free_bytes(pad, elem_size, elem_size);

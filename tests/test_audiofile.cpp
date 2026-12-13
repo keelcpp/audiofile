@@ -1094,10 +1094,10 @@ void test_file_io_and_robustness() {
     TEST_CHECK(mf_info.is_ok() && mf_info->total_notes == 1);
     TEST_CHECK(mf_notes.is_ok() && mf_notes->size() == 1 && (*mf_notes)[0].note_number == 69);
 
-    (void)fs_remove(wav_path);
-    (void)fs_remove(aiff_path);
-    (void)fs_remove(au_path);
-    (void)fs_remove(mid_path);
+    keel::discard(fs_remove(wav_path));
+    keel::discard(fs_remove(aiff_path));
+    keel::discard(fs_remove(au_path));
+    keel::discard(fs_remove(mid_path));
 
     // Empty & tiny buffer errors
     const MemoryReader empty_r{};
@@ -1175,14 +1175,14 @@ void test_file_io_and_robustness() {
 
     // Custom keel::Arena allocator routing + intentionally misaligned Arena cursor check!
     Arena custom_arena(2 * 1024 * 1024);
-    (void)custom_arena.alloc(3, 1); // Leave arena bump offset at odd alignment (offset == 3)
+    keel::discard(custom_arena.alloc(3, 1)); // Leave arena bump offset at odd alignment (offset == 3)
     TEST_CHECK((custom_arena.used() & 7u) != 0u);
     const usize used_before = custom_arena.used();
 
     auto arena_wav = encode_wav(v100, AudioEncodeOptions{.title = "ArenaMeta"}, custom_arena.allocator());
     TEST_CHECK(arena_wav.is_ok() && arena_wav->allocator() == custom_arena.allocator());
 
-    (void)custom_arena.alloc(1, 1); // Force odd offset again right before decoding F64 samples
+    keel::discard(custom_arena.alloc(1, 1)); // Force odd offset again right before decoding F64 samples
     auto arena_dec = decode_wav(MemoryReader(*arena_wav), AudioDecodeOptions{}, custom_arena.allocator());
     TEST_CHECK(arena_dec.is_ok());
     TEST_CHECK(arena_dec->data.allocator() == custom_arena.allocator());
@@ -1191,7 +1191,7 @@ void test_file_io_and_robustness() {
     TEST_CHECK(custom_arena.used() > used_before);
 
     Arena clone_arena(512 * 1024);
-    (void)clone_arena.alloc(5, 1);
+    keel::discard(clone_arena.alloc(5, 1));
     AudioBuffer cloned = arena_dec->clone(clone_arena.allocator());
     TEST_CHECK((reinterpret_cast<usize>(cloned.samples_f64().data()) & (alignof(f64) - 1u)) == 0u);
     TEST_CHECK(ArrayRef<f64>(cloned.samples_f64()) == ArrayRef<f64>(arena_dec->samples_f64()));
@@ -2348,7 +2348,7 @@ void test_audio_stream_writer() {
                            ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
             }
         }
-        (void)fs_remove(fpath);
+        keel::discard(fs_remove(fpath));
     }
 
     // (C) Automatic > 4 GiB WAV -> RF64 (RIFF->RF64 & JUNK->ds64) streaming header upgrade without payload rewrite!
@@ -2413,12 +2413,12 @@ i32 cli_fuzz_dir(StringRef dir_path) {
         ++total;
         const AudioFormat fmt = sniff_audio_format(*reader_res);
         if (fmt == AudioFormat::Midi) {
-            (void)read_midi_info(*reader_res);
+            keel::discard(read_midi_info(*reader_res));
             auto m = decode_midi(*reader_res);
             if (m.is_ok()) ++ok_count;
             else ++err_count;
         } else {
-            (void)read_audio_header(*reader_res);
+            keel::discard(read_audio_header(*reader_res));
             auto d = decode_audio(*reader_res, opts);
             if (d.is_ok()) ++ok_count;
             else ++err_count;
@@ -2540,8 +2540,8 @@ int main(int argc, char** argv) {
         bool native = (argc >= 5 && StringRef(argv[4]) == "1");
         u64 sf = 0;
         u64 ef = Limits<u64>::kMax;
-        if (argc >= 6) (void)parse_u64_arg(StringRef(argv[5]), sf);
-        if (argc >= 7 && StringRef(argv[6]) != "end") (void)parse_u64_arg(StringRef(argv[6]), ef);
+        if (argc >= 6) keel::discard(parse_u64_arg(StringRef(argv[5]), sf));
+        if (argc >= 7 && StringRef(argv[6]) != "end") keel::discard(parse_u64_arg(StringRef(argv[6]), ef));
         return cli_decode(StringRef(argv[2]), StringRef(argv[3]), native, sf, ef);
     }
     if (argc >= 11 && StringRef(argv[1]) == "--encode") {
