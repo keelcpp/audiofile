@@ -379,19 +379,8 @@ struct FrameWindow {
     }
     const usize total_bytes = sample_count * elem_size;
 
-    Array<u8> out(total_bytes, u8{0}, dst_alloc);
-    if (elem_size > 1 && (elem_size & (elem_size - 1u)) == 0u &&
-        (reinterpret_cast<usize>(out.data()) & (elem_size - 1u)) != 0u) {
-        // Align bump allocators (such as Arena at an unaligned offset) before allocating typed sample storage
-        {
-            Array<u8> release_unaligned = keel::move(out);
-            keel::unused(release_unaligned);
-        }
-        void* pad = dst_alloc->alloc_bytes(elem_size, elem_size);
-        dst_alloc->free_bytes(pad, elem_size, elem_size);
-        return Array<u8>(total_bytes, u8{0}, dst_alloc);
-    }
-    return out;
+    static_assert(kDefaultAlign >= alignof(f64), "Array<u8> storage must remain at least 8-byte aligned for f64 views");
+    return Array<u8>(total_bytes, u8{0}, dst_alloc);
 }
 
 [[nodiscard]] constexpr usize sample_index(u64 frame, u32 ch, u64 total_frames, u32 total_channels,
