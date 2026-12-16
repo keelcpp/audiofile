@@ -118,6 +118,7 @@ namespace stream_writer_detail {
 struct AudioStreamWriter::Impl {
     Allocator* alloc = nullptr;
     BufferedFileWriter owned_file{};
+    SmallPtr<ByteWriter> owned_writer{};
     ByteWriter* writer = nullptr;
     bool owns_file = false;
     bool atomic_write = false;
@@ -151,7 +152,7 @@ struct AudioStreamWriter::Impl {
     audio_detail::FlacStreamEncoder* flac_enc = nullptr;
 
     explicit Impl(Allocator* a) noexcept
-        : alloc(a), final_path(a), temp_path(a), title(a), artist(a), comment(a) {}
+        : alloc(a), owned_writer(a), final_path(a), temp_path(a), title(a), artist(a), comment(a) {}
 
     ~Impl() noexcept {
         if (flac_enc) {
@@ -162,6 +163,8 @@ struct AudioStreamWriter::Impl {
 
     [[nodiscard]] Error init_header(const AudioEncodeOptions& opts);
     [[nodiscard]] Error finalize();
+    [[nodiscard]] Error setup_and_write_header(AudioFormat fmt_in, u32 ch_in, f64 sr_in, u16 bps_in, bool float_in,
+                                               const AudioEncodeOptions& opts);
 };
 
 AudioStreamWriter::~AudioStreamWriter() noexcept {
@@ -411,6 +414,24 @@ Error AudioStreamWriter::Impl::init_header(const AudioEncodeOptions& opts) {
     return Error{ErrorCode::NotSupported, 0};
 }
 
+Error AudioStreamWriter::Impl::setup_and_write_header(AudioFormat fmt_in, u32 ch_in, f64 sr_in, u16 bps_in,
+                                                      bool float_in, const AudioEncodeOptions& opts) {
+    fmt = fmt_in;
+    channels = ch_in;
+    sample_rate = sr_in;
+    bps = bps_in;
+    use_float = float_in;
+    big_endian = stream_writer_detail::container_is_big_endian(fmt_in, opts);
+    target_sample_fmt = stream_writer_detail::container_target_sample_format(fmt_in, bps_in, float_in);
+    block_align = ch_in * as<u32>(sample_format_bytes(target_sample_fmt));
+    dither = opts.dither;
+    dither_rng = audio_detail::DitherRng(opts.dither_seed);
+    title = String(opts.title, alloc);
+    artist = String(opts.artist, alloc);
+    comment = String(opts.comment, alloc);
+    return init_header(opts);
+}
+
 Result<AudioStreamWriter> AudioStreamWriter::open_writer(ByteWriter& writer, AudioFormat fmt, u32 channels,
                                                          f64 sample_rate, const AudioEncodeOptions& opts,
                                                          Allocator* alloc) {
@@ -428,21 +449,41 @@ Result<AudioStreamWriter> AudioStreamWriter::open_writer(ByteWriter& writer, Aud
 
     impl->writer = &writer;
     impl->owns_file = false;
-    impl->fmt = fmt;
-    impl->channels = channels;
-    impl->sample_rate = sample_rate;
-    impl->bps = bps;
-    impl->use_float = use_float;
-    impl->big_endian = stream_writer_detail::container_is_big_endian(fmt, opts);
-    impl->target_sample_fmt = stream_writer_detail::container_target_sample_format(fmt, bps, use_float);
-    impl->block_align = channels * as<u32>(sample_format_bytes(impl->target_sample_fmt));
-    impl->dither = opts.dither;
-    impl->dither_rng = audio_detail::DitherRng(opts.dither_seed);
-    impl->title = String(opts.title, dst_alloc);
-    impl->artist = String(opts.artist, dst_alloc);
-    impl->comment = String(opts.comment, dst_alloc);
 
-    const Error herr = impl->init_header(opts);
+    const Error herr = impl->setup_and_write_header(fmt, channels, sample_rate, bps, use_float, opts);
+    if (herr.is_err()) [[unlikely]] {
+        impl->~Impl();
+        dst_alloc->free_bytes(impl, sizeof(Impl), alignof(Impl));
+        return herr;
+    }
+
+    return AudioStreamWriter(impl, dst_alloc);
+}
+
+Result<AudioStreamWriter> AudioStreamWriter::open_owned_writer(SmallPtr<ByteWriter> writer, AudioFormat fmt,
+                                                               u32 channels, f64 sample_rate,
+                                                               const AudioEncodeOptions& opts, Allocator* alloc) {
+    if (!writer) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+
+    u16 bps = 16u;
+    bool use_float = false;
+    const ErrorCode v_ec = stream_writer_detail::validate_stream_open_common(fmt, channels, sample_rate, opts, bps,
+                                                                             use_float);
+    if (v_ec != ErrorCode::Ok) [[unlikely]] {
+        return v_ec;
+    }
+
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    void* mem = dst_alloc->alloc_bytes(sizeof(Impl), alignof(Impl));
+    auto* impl = ::new (mem) Impl(dst_alloc);
+
+    impl->owned_writer = keel::move(writer);
+    impl->writer = impl->owned_writer.get();
+    impl->owns_file = false;
+
+    const Error herr = impl->setup_and_write_header(fmt, channels, sample_rate, bps, use_float, opts);
     if (herr.is_err()) [[unlikely]] {
         impl->~Impl();
         dst_alloc->free_bytes(impl, sizeof(Impl), alignof(Impl));
@@ -772,6 +813,10 @@ Error AudioStreamWriter::close() noexcept {
     }
 
     const Error flush_err = m_impl->writer ? m_impl->writer->flush() : Error::ok();
+    if (m_impl->owned_writer) {
+        m_impl->writer = nullptr;
+        m_impl->owned_writer.reset();
+    }
     return fin_err.is_err() ? fin_err : flush_err;
 }
 

@@ -2384,6 +2384,50 @@ void test_audio_stream_writer() {
         TEST_CHECK(mem_eq(hdr.data() + 72u, "data", 4));
         TEST_CHECK(read_le32(hdr.data() + 76u) == 0xFFFFFFFFu);
     }
+
+    // (D) Owned inline SmallPtr<ByteWriter> (and FixedPtr<MemoryWriter> conversion) via open_owned_writer
+    {
+        Array<u8> owned_wav_out;
+        auto inline_mw = SmallPtr<ByteWriter>::make<MemoryWriter>(owned_wav_out);
+        TEST_CHECK(inline_mw.is_inline());
+        auto sw_owned = AudioStreamWriter::open_owned_writer(keel::move(inline_mw), AudioFormat::Wav, 2u, 48000.0,
+                                                             AudioEncodeOptions{.bits_per_sample = 16u});
+        TEST_CHECK(sw_owned.is_ok());
+        TEST_CHECK(sw_owned->write_frames(c0).is_ok());
+        TEST_CHECK(sw_owned->write_frames(c1).is_ok());
+        TEST_CHECK(sw_owned->write_frames(c2).is_ok());
+        TEST_CHECK(sw_owned->write_frames(c3).is_ok());
+        TEST_CHECK(sw_owned->close().is_ok());
+
+        auto dec = decode_audio(owned_wav_out, AudioDecodeOptions{.native_sample_type = true});
+        TEST_CHECK(dec.is_ok() && dec->frames == kTotal && ArrayRef<i16>(dec->samples_i16()) == full_i16.as_ref());
+
+        // Owned BufferedFileWriter: close() must release the OS file handle immediately before destructor runs
+        const String owned_fpath = path_join(*tmp_dir_res, "stream_owned_bfw.wav");
+        auto bfw_res = BufferedFileWriter::open(owned_fpath);
+        TEST_CHECK(bfw_res.is_ok());
+        if (bfw_res.is_ok()) {
+            auto sw_file = AudioStreamWriter::open_owned_writer(
+                SmallPtr<ByteWriter>::make<BufferedFileWriter>(keel::move(*bfw_res)), AudioFormat::Wav, 2u, 48000.0,
+                AudioEncodeOptions{.bits_per_sample = 16u});
+            TEST_CHECK(sw_file.is_ok());
+            TEST_CHECK(sw_file->write_frames(c0).is_ok());
+            TEST_CHECK(sw_file->write_frames(c1).is_ok());
+            TEST_CHECK(sw_file->write_frames(c2).is_ok());
+            TEST_CHECK(sw_file->write_frames(c3).is_ok());
+            TEST_CHECK(sw_file->close().is_ok());
+
+            // Verify file can be read AND deleted while `sw_file` is still in scope
+            auto fdec = read_audio(owned_fpath, AudioDecodeOptions{.native_sample_type = true});
+            TEST_CHECK(fdec.is_ok() && fdec->frames == kTotal &&
+                       ArrayRef<i16>(fdec->samples_i16()) == full_i16.as_ref());
+            TEST_CHECK(fs_remove(owned_fpath).is_ok());
+        }
+
+        // Null SmallPtr rejected cleanly
+        auto sw_null = AudioStreamWriter::open_owned_writer(nullptr, AudioFormat::Wav, 2u, 48000.0);
+        TEST_CHECK(sw_null.is_err() && sw_null.error().code == ErrorCode::InvalidArgument);
+    }
 }
 
 i32 cli_encode_midi(StringRef out_path) {

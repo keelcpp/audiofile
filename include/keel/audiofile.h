@@ -4,6 +4,7 @@
 #include "keel/function_ref.h"
 #include "keel/io.h"
 #include "keel/result.h"
+#include "keel/smart_ptr.h"
 #include "keel/string.h"
 
 namespace keel::audiofile {
@@ -826,6 +827,10 @@ public:
     [[nodiscard]] static Result<AudioStreamWriter> open_writer(ByteWriter& writer, AudioFormat fmt, u32 channels,
                                                                f64 sample_rate, const AudioEncodeOptions& opts = {},
                                                                Allocator* alloc = nullptr);
+    [[nodiscard]] static Result<AudioStreamWriter> open_owned_writer(SmallPtr<ByteWriter> writer, AudioFormat fmt,
+                                                                     u32 channels, f64 sample_rate,
+                                                                     const AudioEncodeOptions& opts = {},
+                                                                     Allocator* alloc = nullptr);
 
     [[nodiscard]] bool is_open() const noexcept { return m_impl != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return m_impl != nullptr; }
